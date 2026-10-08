@@ -141,6 +141,8 @@ Display backlight control and sleep modes are configured in `/config/settings.js
 
 ## Environment Variables
 
+Settings-related variables (`TEMP_UNIT`, `SWITCH_TIME`, `NETWORK_INTERFACE`, `SLEEP_*`, `STANDBY_DELAY`) are written into `/config/settings.json` only when their value **changes** between container starts (tracked in `/config/.env-applied`). Changes made in the WebUI therefore survive restarts; edit the variable in your container template to override them again. Invalid values are ignored with a warning.
+
 | Variable | Default | Description |
 |---|---|---|
 | `DEVICE` | `/dev/ttyACM0` | Path to USB UART device. Auto-detects if omitted. |

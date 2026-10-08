@@ -99,40 +99,80 @@ fi
 
 # Ensure settings.json exists in /config
 SETTINGS_FILE="/config/settings.json"
+SETTINGS_SEEDED="false"
 if [ ! -f "$SETTINGS_FILE" ]; then
     if [ -f /app/default-cfg/settings.json ]; then
         log_info "Seeding default settings.json to /config/settings.json..."
         cp /app/default-cfg/settings.json "$SETTINGS_FILE"
+        SETTINGS_SEEDED="true"
     fi
 fi
 
-# Apply any explicit environment variables to settings.json
-if [ -f "$SETTINGS_FILE" ]; then
-    if [ -n "${SLEEP_SCHEDULE_ENABLED:-}" ]; then
-        sed -i "s/\"sleepScheduleEnabled\": [a-z]*/\"sleepScheduleEnabled\": ${SLEEP_SCHEDULE_ENABLED}/g" "$SETTINGS_FILE" 2>/dev/null || true
+# Environment variables -> settings.json
+#
+# settings.json is the source of truth so that changes made in the WebUI survive
+# container restarts. Unraid passes every template variable on every start, so an
+# environment variable is only written into settings.json when its value differs
+# from the one applied on the previous start (tracked in /config/.env-applied).
+# Change a variable in the container template and it takes effect; leave it alone
+# and the WebUI value stays.
+ENV_STATE_FILE="/config/.env-applied"
+ENV_STATE_EXISTED="false"
+[ -f "$ENV_STATE_FILE" ] && ENV_STATE_EXISTED="true"
+touch "$ENV_STATE_FILE" 2>/dev/null || true
+
+# apply_env_setting ENV_VAR json_key kind
+#   kind: bool | uint | time | unit | iface
+apply_env_setting() {
+    local var="$1" key="$2" kind="$3"
+    local value="${!var:-}"
+    [ -n "$value" ] || return 0
+
+    case "$kind" in
+        bool)  value="${value,,}"; [[ "$value" =~ ^(true|false)$ ]] ;;
+        uint)  [[ "$value" =~ ^[0-9]+$ ]] ;;
+        time)  [[ "$value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] ;;
+        unit)  value="${value^^}"; [[ "$value" =~ ^[CF]$ ]] ;;
+        iface) [[ "$value" =~ ^[A-Za-z0-9_.:@-]+$ ]] ;;
+    esac || { log_warn "Ignoring invalid $var='${!var}' (expected $kind)."; return 0; }
+
+    local previous
+    previous=$(grep -m1 "^${var}=" "$ENV_STATE_FILE" 2>/dev/null | cut -d= -f2- || true)
+    [ "$previous" != "$value" ] || return 0
+
+    # Upgrade from versions that re-applied env vars on every start: settings.json
+    # already matches the environment, so just start tracking without touching it.
+    if [ "$ENV_STATE_EXISTED" = "false" ] && [ "$SETTINGS_SEEDED" = "false" ]; then
+        :
+    elif [ ! -f "$SETTINGS_FILE" ] || ! grep -q "\"${key}\":" "$SETTINGS_FILE"; then
+        log_warn "Cannot apply $var: key '$key' not found in $SETTINGS_FILE."
+        return 0
+    else
+        case "$kind" in
+            bool|uint) sed -i "s/\"${key}\": [A-Za-z0-9.]*/\"${key}\": ${value}/" "$SETTINGS_FILE" ;;
+            *)         sed -i "s/\"${key}\": \"[^\"]*\"/\"${key}\": \"${value}\"/" "$SETTINGS_FILE" ;;
+        esac
+        log_info "Applied $var=$value to settings.json (changed since last start)."
     fi
-    if [ -n "${SLEEP_START_TIME:-}" ]; then
-        sed -i "s/\"sleepStartTime\": \"[^\"]*\"/\"sleepStartTime\": \"${SLEEP_START_TIME}\"/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${SLEEP_END_TIME:-}" ]; then
-        sed -i "s/\"sleepEndTime\": \"[^\"]*\"/\"sleepEndTime\": \"${SLEEP_END_TIME}\"/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${SLEEP_ON_STANDBY:-}" ]; then
-        sed -i "s/\"sleepOnAllDisksStandby\": [a-z]*/\"sleepOnAllDisksStandby\": ${SLEEP_ON_STANDBY}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${STANDBY_DELAY:-}" ]; then
-        sed -i "s/\"standbyDelaySeconds\": [0-9]*/\"standbyDelaySeconds\": ${STANDBY_DELAY}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${TEMP_UNIT:-}" ]; then
-        sed -i "s/\"tempUnit\": \"[^\"]*\"/\"tempUnit\": \"${TEMP_UNIT}\"/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${SWITCH_TIME:-}" ]; then
-        sed -i "s/\"switchTime\": [0-9]*/\"switchTime\": ${SWITCH_TIME}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${REFRESH_INTERVAL:-}" ]; then
-        sed -i "s/\"refreshInterval\": [0-9]*/\"refreshInterval\": ${REFRESH_INTERVAL}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-fi
+
+    sed -i "/^${var}=/d" "$ENV_STATE_FILE"
+    echo "${var}=${value}" >> "$ENV_STATE_FILE"
+}
+
+apply_env_setting SLEEP_SCHEDULE_ENABLED sleepScheduleEnabled bool
+apply_env_setting SLEEP_START_TIME       sleepStartTime       time
+apply_env_setting SLEEP_END_TIME         sleepEndTime         time
+apply_env_setting SLEEP_ON_STANDBY       sleepOnAllDisksStandby bool
+apply_env_setting STANDBY_DELAY          standbyDelaySeconds  uint
+apply_env_setting TEMP_UNIT              tempUnit             unit
+apply_env_setting SWITCH_TIME            switchTime           uint
+apply_env_setting REFRESH_INTERVAL       refreshInterval      uint
+apply_env_setting NETWORK_INTERFACE      interface            iface
+
+# aster-sysinfo prefers TEMP_UNIT / NETWORK_INTERFACE from its environment over
+# settings.json, which would make WebUI changes to them ineffective. They have
+# been synced above, so hide them from the child processes.
+unset TEMP_UNIT NETWORK_INTERFACE
 
 # ------------------------------------------------------------------------------
 # 2. Detect Display Serial Device
@@ -179,14 +219,6 @@ if [ "${ENABLE_SYSINFO:-true}" = "true" ]; then
 
     if [ -f "$SETTINGS_FILE" ]; then
         SYSINFO_ARGS+=("--settings" "$SETTINGS_FILE")
-    fi
-
-    if [ -n "${NETWORK_INTERFACE:-}" ]; then
-        SYSINFO_ARGS+=("--network-interface" "$NETWORK_INTERFACE")
-    fi
-
-    if [ -n "${TEMP_UNIT:-}" ]; then
-        SYSINFO_ARGS+=("--temp-unit" "$TEMP_UNIT")
     fi
 
     log_info "Starting aster-sysinfo metrics collector (${SYSINFO_ARGS[*]})..."
@@ -241,18 +273,40 @@ fi
 
 log_info "Launching asterctl with arguments: ${ASTERCTL_ARGS[*]}"
 
-# Supervisor loop to keep running and recover from transient disconnects
+# Supervisor loop to keep running and recover from transient disconnects.
+# Restart delay backs off exponentially (3s -> 60s) while asterctl keeps failing
+# quickly, and resets once it has stayed up for a while.
+RESTART_DELAY=3
+MAX_RESTART_DELAY=60
+STABLE_RUNTIME=30
+
 while true; do
     log_info "Starting asterctl display daemon..."
+    STARTED_AT=$SECONDS
     /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" &
     ASTERCTL_PID=$!
 
-    # Wait for asterctl process
-    wait "$ASTERCTL_PID" || true
-    EXIT_CODE=$?
+    # `wait` returns the child's real exit status; don't let `set -e` abort on it.
+    # (If a shutdown signal interrupts the wait, the trap runs cleanup and exits.)
+    if wait "$ASTERCTL_PID"; then
+        EXIT_CODE=0
+    else
+        EXIT_CODE=$?
+    fi
+    RUNTIME=$((SECONDS - STARTED_AT))
 
-    log_warn "asterctl process exited with code $EXIT_CODE."
-    
-    # Sleep 3 seconds before attempting restart
-    sleep 3
+    if [ "$RUNTIME" -ge "$STABLE_RUNTIME" ]; then
+        RESTART_DELAY=3
+    fi
+
+    log_warn "asterctl exited with code $EXIT_CODE after ${RUNTIME}s. Restarting in ${RESTART_DELAY}s..."
+    # Sleep in the background so a shutdown signal interrupts it immediately
+    # (a foreground sleep would delay the trap past Docker's stop timeout).
+    sleep "$RESTART_DELAY" &
+    wait $! || true
+
+    RESTART_DELAY=$((RESTART_DELAY * 2))
+    if [ "$RESTART_DELAY" -gt "$MAX_RESTART_DELAY" ]; then
+        RESTART_DELAY=$MAX_RESTART_DELAY
+    fi
 done
