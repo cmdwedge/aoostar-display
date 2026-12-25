@@ -80,6 +80,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       border-radius: 20px;
       font-weight: 600;
     }
+    .status-badge.sleeping {
+      color: var(--orange);
+      background: var(--orange-glow);
+    }
+    .status-badge.sleeping .pulse-dot {
+      background: var(--orange);
+      box-shadow: 0 0 8px var(--orange);
+    }
     .pulse-dot {
       width: 8px;
       height: 8px;
@@ -126,6 +134,26 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       object-fit: contain;
       display: block;
       border-radius: 8px;
+      transition: opacity 0.3s ease;
+    }
+    .lcd-bezel.sleeping img {
+      opacity: 0.35;
+    }
+    .sleep-overlay {
+      position: absolute;
+      top: 12px;
+      right: 14px;
+      background: rgba(11, 15, 25, 0.85);
+      border: 1px solid var(--orange);
+      color: var(--orange);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 12px;
+      border-radius: 16px;
+      display: none;
+    }
+    .lcd-bezel.sleeping .sleep-overlay {
+      display: block;
     }
     .preview-toolbar {
       display: flex;
@@ -326,7 +354,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <p class="hint">Front Panel Monitor & Power Controller</p>
         </div>
       </div>
-      <div class="status-badge">
+      <div class="status-badge" id="status-badge">
         <span class="pulse-dot"></span>
         <span id="header-status">Daemon Online</span>
       </div>
@@ -334,8 +362,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     <!-- Live Preview Card -->
     <div class="preview-card">
-      <div class="lcd-bezel">
+      <div class="lcd-bezel" id="lcd-bezel">
         <img id="lcd-preview" src="/api/preview" alt="Live Front LCD Panel Preview" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'960\' height=\'376\' viewBox=\'0 0 960 376\'><rect width=\'960\' height=\'376\' fill=\'%230b0f19\'/><text x=\'50%25\' y=\'50%25\' font-family=\'sans-serif\' font-size=\'28\' fill=\'%238b949e\' dominant-baseline=\'middle\' text-anchor=\'middle\'>Display Backlight Asleep or Initializing...</text></svg>'">
+        <div class="sleep-overlay" id="sleep-overlay">Backlight Off</div>
       </div>
       <div class="preview-toolbar">
         <button onclick="setPower('on')" class="btn-primary">Power On</button>
@@ -488,11 +517,28 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         if (!res.ok) return;
         const data = await res.json();
         
+        const badge = document.getElementById('status-badge');
+        const bezel = document.getElementById('lcd-bezel');
+        const headerText = document.getElementById('header-status');
+        const modeLabel = (data.power_state || 'auto').toUpperCase();
+        if (data.is_sleeping) {
+          badge.classList.add('sleeping');
+          bezel.classList.add('sleeping');
+          headerText.textContent = 'Backlight Off (' + modeLabel + ')';
+        } else {
+          badge.classList.remove('sleeping');
+          bezel.classList.remove('sleeping');
+          const pName = data.active_panel_name ? ' • ' + data.active_panel_name.split(' ')[0] + ' ' + (data.active_panel_name.split(' ')[1] || '') : '';
+          headerText.textContent = 'Active (' + modeLabel + ')' + pName.trimEnd();
+        }
+
         if (data.sensors) {
           const s = data.sensors;
+          const rawCpu = s.cpu_usage_percent ?? s.cpu_percent;
+          const cpuParsed = rawCpu !== undefined ? parseFloat(rawCpu) : NaN;
           document.getElementById('stat-ip').textContent = s.net_ip_address || s.net_default_ip_address || '--';
           document.getElementById('stat-cpu-temp').textContent = s.cpu_temperature ? s.cpu_temperature + '°' : '--';
-          document.getElementById('stat-cpu-load').textContent = s.cpu_percent ? s.cpu_percent + '%' : '--';
+          document.getElementById('stat-cpu-load').textContent = !isNaN(cpuParsed) ? Math.round(cpuParsed) + '%' : '--';
           document.getElementById('stat-ram').textContent = s.memory_Temperature || '--';
           document.getElementById('stat-up').textContent = s.net_upload_speed || '--';
           document.getElementById('stat-down').textContent = s.net_download_speed || '--';

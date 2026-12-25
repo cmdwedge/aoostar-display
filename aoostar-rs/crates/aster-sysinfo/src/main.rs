@@ -19,7 +19,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use sysinfo::{Components, DiskKind, Disks, Networks, System};
 use tempfile::Builder;
 
@@ -86,33 +86,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut sensors = HashMap::with_capacity(64);
     let mut sysinfo_source = SysinfoSource::new(args.settings, args.network_interface, args.temp_unit);
-    let is_f = sysinfo_source.temp_unit_is_f;
+    sysinfo_source.cli_smartctl = use_smartctl;
 
     let refresh = Duration::from_secs(args.refresh.unwrap_or_default() as u64);
 
     let disk_refresh = Duration::from_secs(args.disk_refresh.unwrap_or_default() as u64);
     let mut disk_refresh_time = Instant::now();
     if !disk_refresh.is_zero() {
-        update_linux_storage_sensors(&mut sensors, use_smartctl, is_f)?;
+        update_linux_storage_sensors(
+            &mut sensors,
+            sysinfo_source.effective_smartctl(),
+            sysinfo_source.temp_unit_is_f,
+        )?;
     }
 
     if !refresh.is_zero() {
         info!(
             "Starting aster-sysinfo with refresh={}ms (temp_unit={})",
             refresh.as_millis(),
-            if is_f { "F" } else { "C" }
+            if sysinfo_source.temp_unit_is_f { "F" } else { "C" }
         );
     }
 
     loop {
         let upd_start_time = Instant::now();
 
+        let settings_changed = sysinfo_source.check_reload_settings();
         sysinfo_source.refresh();
         sysinfo_source.update_sensors(&mut sensors)?;
 
-        if !disk_refresh.is_zero() && disk_refresh_time.elapsed() > disk_refresh {
+        if !disk_refresh.is_zero() && (settings_changed || disk_refresh_time.elapsed() > disk_refresh) {
             debug!("Refreshing individual disks");
-            update_linux_storage_sensors(&mut sensors, use_smartctl, is_f)?;
+            update_linux_storage_sensors(
+                &mut sensors,
+                sysinfo_source.effective_smartctl(),
+                sysinfo_source.temp_unit_is_f,
+            )?;
             disk_refresh_time = Instant::now();
         }
 
@@ -241,15 +250,15 @@ pub fn get_host_unraid_ip() -> Option<String> {
 
 pub fn read_setting_from_file(path: &Path, key: &str) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        if line.contains(key) {
-            if let Some((_, val)) = line.split_once(':') {
-                let trimmed = val.trim().trim_matches(',').trim_matches('"').trim();
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+    let pattern = format!(
+        r#""{}"\s*:\s*(?:"([^"]*)"|([A-Za-z0-9_.-]+))"#,
+        regex::escape(key)
+    );
+    let re = Regex::new(&pattern).ok()?;
+    let caps = re.captures(&content)?;
+    caps.get(1)
+        .or_else(|| caps.get(2))
+        .map(|m| m.as_str().trim().to_string())
 }
 
 pub fn format_temperature(celsius: f32, is_fahrenheit: bool) -> String {
@@ -298,8 +307,12 @@ pub struct SysinfoSource {
     last_refresh: Option<Instant>,
     refresh_duration: Option<Duration>,
     prev_host_traffic: HashMap<String, (u64, u64, Instant)>,
+    settings_path: PathBuf,
+    last_settings_mtime: Option<SystemTime>,
     pub temp_unit_is_f: bool,
     pub configured_interface: Option<String>,
+    pub cli_smartctl: bool,
+    pub settings_smartctl: Option<bool>,
     last_reported_iface: Option<String>,
 }
 
@@ -316,24 +329,31 @@ impl SysinfoSource {
         temp_unit: Option<String>,
     ) -> Self {
         let effective_settings = settings_path.unwrap_or_else(|| PathBuf::from("/config/settings.json"));
+        let last_settings_mtime = fs::metadata(&effective_settings)
+            .and_then(|m| m.modified())
+            .ok();
+
         let temp_unit_is_f = if let Some(u) = temp_unit {
             u.to_uppercase().starts_with('F')
-        } else if let Ok(u) = std::env::var("TEMP_UNIT") {
-            u.to_uppercase().starts_with('F')
         } else if let Some(u) = read_setting_from_file(&effective_settings, "tempUnit") {
+            u.to_uppercase().starts_with('F')
+        } else if let Ok(u) = std::env::var("TEMP_UNIT") {
             u.to_uppercase().starts_with('F')
         } else {
             false
         };
 
         let configured_interface = forced_network_iface.or_else(|| {
-            if let Ok(i) = std::env::var("NETWORK_INTERFACE") {
+            if let Some(i) = read_setting_from_file(&effective_settings, "interface") {
                 let t = i.trim();
                 if !t.is_empty() && t != "auto" {
                     return Some(t.to_string());
                 }
+                if t == "auto" {
+                    return None;
+                }
             }
-            if let Some(i) = read_setting_from_file(&effective_settings, "interface") {
+            if let Ok(i) = std::env::var("NETWORK_INTERFACE") {
                 let t = i.trim();
                 if !t.is_empty() && t != "auto" {
                     return Some(t.to_string());
@@ -341,6 +361,9 @@ impl SysinfoSource {
             }
             None
         });
+
+        let settings_smartctl = read_setting_from_file(&effective_settings, "enableSmart")
+            .and_then(|v| v.parse::<bool>().ok());
 
         Self {
             sys: System::new_all(),
@@ -350,10 +373,74 @@ impl SysinfoSource {
             last_refresh: None,
             refresh_duration: None,
             prev_host_traffic: HashMap::new(),
+            settings_path: effective_settings,
+            last_settings_mtime,
             temp_unit_is_f,
             configured_interface,
+            cli_smartctl: false,
+            settings_smartctl,
             last_reported_iface: None,
         }
+    }
+
+    pub fn effective_smartctl(&self) -> bool {
+        self.cli_smartctl || self.settings_smartctl.unwrap_or(false)
+    }
+
+    /// Checks if `settings.json` changed on disk and live-reloads `tempUnit`, `interface`, and `enableSmart`.
+    /// Returns `true` if any setting changed.
+    pub fn check_reload_settings(&mut self) -> bool {
+        let Ok(mtime) = fs::metadata(&self.settings_path).and_then(|m| m.modified()) else {
+            return false;
+        };
+        if Some(mtime) == self.last_settings_mtime {
+            return false;
+        }
+        self.last_settings_mtime = Some(mtime);
+
+        let mut changed = false;
+
+        if let Some(u) = read_setting_from_file(&self.settings_path, "tempUnit") {
+            let new_is_f = u.to_uppercase().starts_with('F');
+            if new_is_f != self.temp_unit_is_f {
+                info!(
+                    "Reloaded tempUnit from {:?}: {}",
+                    self.settings_path,
+                    if new_is_f { "F" } else { "C" }
+                );
+                self.temp_unit_is_f = new_is_f;
+                changed = true;
+            }
+        }
+
+        if let Some(i) = read_setting_from_file(&self.settings_path, "interface") {
+            let t = i.trim();
+            let new_iface = if t.is_empty() || t == "auto" {
+                None
+            } else {
+                Some(t.to_string())
+            };
+            if new_iface != self.configured_interface {
+                info!(
+                    "Reloaded network.interface from {:?}: {:?}",
+                    self.settings_path, new_iface
+                );
+                self.configured_interface = new_iface;
+                changed = true;
+            }
+        }
+
+        if let Some(s) = read_setting_from_file(&self.settings_path, "enableSmart")
+            .and_then(|v| v.parse::<bool>().ok())
+        {
+            if Some(s) != self.settings_smartctl {
+                info!("Reloaded sensors.enableSmart from {:?}: {s}", self.settings_path);
+                self.settings_smartctl = Some(s);
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     pub fn refresh(&mut self) {
@@ -409,13 +496,16 @@ impl SysinfoSource {
         add_sensor(sensors, "mem_total", format_bytes(self.sys.total_memory()));
         add_sensor(sensors, "mem_used_bytes", self.sys.used_memory());
         add_sensor(sensors, "mem_used", format_bytes(self.sys.used_memory()));
+        let total_mem = self.sys.total_memory();
+        let mem_pct = if total_mem > 0 {
+            (self.sys.used_memory() as f64 * 100.0) / total_mem as f64
+        } else {
+            0.0
+        };
         add_sensor(
             sensors,
             "mem_usage_percent",
-            format!(
-                "{:.1}",
-                (self.sys.used_memory() * 100) as f64 / self.sys.total_memory() as f64
-            ),
+            format!("{:.1}", mem_pct),
         );
 
         add_sensor(sensors, "swap_free_bytes", self.sys.free_swap());
@@ -424,13 +514,16 @@ impl SysinfoSource {
         add_sensor(sensors, "swap_total", format_bytes(self.sys.total_swap()));
         add_sensor(sensors, "swap_used_bytes", self.sys.used_swap());
         add_sensor(sensors, "swap_used", format_bytes(self.sys.used_swap()));
+        let total_swap = self.sys.total_swap();
+        let swap_pct = if total_swap > 0 {
+            (self.sys.used_swap() as f64 * 100.0) / total_swap as f64
+        } else {
+            0.0
+        };
         add_sensor(
             sensors,
             "swap_usage_percent",
-            format!(
-                "{:.1}",
-                (self.sys.used_swap() * 100) as f64 / self.sys.total_swap() as f64
-            ),
+            format!("{:.1}", swap_pct),
         );
 
         // System information:
@@ -500,11 +593,25 @@ impl SysinfoSource {
                 }
                 _ => continue,
             }
+            let total_space = disk.total_space();
+            let avail_space = disk.available_space();
+            let used = total_space.saturating_sub(avail_space);
+            let usage_int = if total_space > 0 {
+                used * 100 / total_space
+            } else {
+                0
+            };
+            let usage_f64 = if total_space > 0 {
+                (used as f64 * 100.0) / total_space as f64
+            } else {
+                0.0
+            };
+
             // special label for AOOSTAR-X system panel
             add_sensor(
                 sensors,
                 format!("{label}_usage_percent"),
-                (disk.total_space() - disk.available_space()) * 100 / disk.total_space(),
+                usage_int,
             );
 
             // using similar labels as AOOSTAR-X, but combining `{label2}_{label}`
@@ -512,34 +619,29 @@ impl SysinfoSource {
             add_sensor(
                 sensors,
                 format!("disk_{device}_total_bytes"),
-                disk.total_space(),
+                total_space,
             );
             add_sensor(
                 sensors,
                 format!("disk_{device}_total"),
-                format_bytes(disk.total_space()),
+                format_bytes(total_space),
             );
-            let used = disk.total_space() - disk.available_space();
             add_sensor(sensors, format!("disk_{device}_used_bytes"), used);
             add_sensor(sensors, format!("disk_{device}_used"), format_bytes(used));
             add_sensor(
                 sensors,
                 format!("disk_{device}_free_bytes"),
-                disk.available_space(),
+                avail_space,
             );
             add_sensor(
                 sensors,
                 format!("disk_{device}_free"),
-                format_bytes(disk.available_space()),
+                format_bytes(avail_space),
             );
             add_sensor(
                 sensors,
                 format!("disk_{device}_usage_percent"),
-                format!(
-                    "{:.1}",
-                    (disk.total_space() - disk.available_space()) as f64 * 100.0
-                        / disk.total_space() as f64
-                ),
+                format!("{:.1}", usage_f64),
             );
         }
 
@@ -637,7 +739,7 @@ impl SysinfoSource {
             Vec::new()
         };
 
-        let configured_iface = self.configured_interface.clone().or_else(get_configured_network_interface);
+        let configured_iface = self.configured_interface.clone();
         let host_lan_ip = get_host_unraid_ip();
 
         let mut best_interface: Option<(String, u64, Option<String>, u64)> = None;
@@ -967,7 +1069,11 @@ pub fn format_disk_summary(used_bytes: u64, size_bytes: u64) -> String {
     }
 }
 
-fn update_unraid_storage_sensors(sensors: &mut HashMap<String, String>, is_f: bool) -> bool {
+fn update_unraid_storage_sensors(
+    sensors: &mut HashMap<String, String>,
+    use_smartctl: bool,
+    is_f: bool,
+) -> bool {
     let disks_ini_path = Path::new("/var/local/emhttp/disks.ini");
     if !disks_ini_path.exists() {
         return false;
@@ -1024,8 +1130,8 @@ fn update_unraid_storage_sensors(sensors: &mut HashMap<String, String>, is_f: bo
 
             if temp != "*" && !temp.is_empty() {
                 final_temp = Some(temp.to_string());
-            } else if spindown == "0" && !device.is_empty() {
-                // Disk is active in Unraid, query smartctl safely (won't wake if standby)
+            } else if use_smartctl && spindown == "0" && !device.is_empty() {
+                // Disk is active in Unraid and SMART polling is enabled; query smartctl safely (won't wake if standby)
                 if let Ok(Some(t)) = get_smartctl_disk_temperature(device) {
                     final_temp = Some(t.to_string());
                 }
@@ -1193,7 +1299,7 @@ fn update_linux_storage_sensors(
     is_f: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // If Unraid /var/local/emhttp/disks.ini exists, use it for native array & pool status
-    if update_unraid_storage_sensors(sensors, is_f) {
+    if update_unraid_storage_sensors(sensors, use_smartctl, is_f) {
         return Ok(());
     }
 
@@ -1670,5 +1776,35 @@ mod tests {
         assert_eq!(devs[1].name, "br0");
         assert_eq!(devs[1].rx_bytes, 1044439050);
         assert_eq!(devs[1].tx_bytes, 827299042);
+    }
+
+    #[test]
+    fn test_live_settings_reload() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            r#"{{"general":{{"tempUnit":"C"}},"network":{{"interface":"auto"}},"sensors":{{"enableSmart":false}}}}"#
+        )
+        .unwrap();
+
+        let mut src = SysinfoSource::new(Some(tmp.path().to_path_buf()), None, None);
+        assert!(!src.temp_unit_is_f);
+        assert_eq!(src.configured_interface, None);
+        assert!(!src.effective_smartctl());
+
+        // Rewrite file with new mtime and updated values
+        sleep(Duration::from_millis(20));
+        fs::write(
+            tmp.path(),
+            r#"{"general":{"tempUnit":"F"},"network":{"interface":"eth1"},"sensors":{"enableSmart":true}}"#,
+        )
+        .unwrap();
+        // Force mtime check to trigger even on coarse-granularity filesystems
+        src.last_settings_mtime = None;
+
+        assert!(src.check_reload_settings());
+        assert!(src.temp_unit_is_f);
+        assert_eq!(src.configured_interface.as_deref(), Some("eth1"));
+        assert!(src.effective_smartctl());
     }
 }

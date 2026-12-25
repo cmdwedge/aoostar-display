@@ -3,23 +3,23 @@
   <Name>aoostar-display</Name>
   <Repository>aoostar-display:latest</Repository>
   <Registry></Registry>
-  <Network>bridge</Network>
+  <Network>host</Network>
   <MyIP></MyIP>
   <Shell>bash</Shell>
-  <Privileged>true</Privileged>
-  <Support>https://github.com/zehnm/aoostar-rs</Support>
-  <Project>https://github.com/zehnm/aoostar-rs</Project>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/cmdwedge/aoostar-display/issues</Support>
+  <Project>https://github.com/cmdwedge/aoostar-display</Project>
   <Overview>
     High-performance, lightweight Rust daemon for driving the front LCD panel (960x376) on the AOOSTAR WTR Max NAS and GEM12+ PRO.
     
     Features:
     - Replaces heavy Python-based software with a fast, safe, and minimal Alpine Linux Rust container
-    - Real-time CPU, RAM, storage, 10GbE network throughput, and temperature panels
-    - Docker bridge networking support with accurate host network monitoring
+    - Embedded WebUI on port 8744 with live LCD screen preview, instant power toggles, and live configuration
+    - Real-time CPU, RAM, storage, 10GbE network throughput, LAN IP, and temperature panels
+    - Disk spindown preservation (never wakes sleeping Unraid array drives)
     - Screen Power Management: sleep schedule (night mode) and drive spindown sleep triggers
     - Differential frame caching to minimize USB bus overhead
     - Automatic LCD backlight power-off on container shutdown
-    - Configurable panels, fonts, and operational parameters in /config/settings.json
   </Overview>
   <Category>Status: Tools: System: Hardware:</Category>
   <WebUI>http://[IP]:[PORT:8744]</WebUI>
@@ -43,11 +43,6 @@
     <Volume>
       <HostDir>/var/local/emhttp</HostDir>
       <ContainerDir>/var/local/emhttp</ContainerDir>
-      <Mode>ro</Mode>
-    </Volume>
-    <Volume>
-      <HostDir>/proc/net/dev</HostDir>
-      <ContainerDir>/host/proc/net/dev</ContainerDir>
       <Mode>ro</Mode>
     </Volume>
     <Volume>
@@ -139,9 +134,8 @@
     </Variable>
   </Environment>
   <Config Name="Appdata Config Directory" Target="/config" Default="/mnt/user/appdata/aoostar-display" Mode="rw" Description="Persistent configuration directory for settings.json, monitor.json, custom panels, and sensor mapping." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/aoostar-display</Config>
-  <Config Name="WebUI Port" Target="8744" Default="8744" Mode="tcp" Description="Web interface port for display configuration and management (future Web UI)." Type="Port" Display="always" Required="false" Mask="false">8744</Config>
-  <Config Name="Unraid State Directory" Target="/var/local/emhttp" Default="/var/local/emhttp" Mode="ro" Description="Read-only access to Unraid system state (disks.ini and var.ini) for native array drive temperatures, capacity, spindown detection, and host IP." Type="Path" Display="always" Required="false" Mask="false">/var/local/emhttp</Config>
-  <Config Name="Host Network Statistics" Target="/host/proc/net/dev" Default="/proc/net/dev" Mode="ro" Description="Host network statistics for accurate physical 10GbE throughput monitoring while running on Docker bridge network." Type="Path" Display="always" Required="false" Mask="false">/proc/net/dev</Config>
+  <Config Name="WebUI Port" Target="8744" Default="8744" Mode="tcp" Description="Embedded WebUI port for live LCD preview, power control, and display configuration." Type="Port" Display="always" Required="false" Mask="false">8744</Config>
+  <Config Name="Unraid State Directory" Target="/var/local/emhttp" Default="/var/local/emhttp" Mode="ro" Description="Read-only access to Unraid system state (disks.ini and var.ini) for native array drive temperatures, capacity, spindown detection, and timezone." Type="Path" Display="always" Required="false" Mask="false">/var/local/emhttp</Config>
   <Config Name="Serial Device Path" Target="DEVICE" Default="/dev/ttyACM0" Description="Serial device path for the front LCD display UART (e.g. /dev/ttyACM0)." Type="Variable" Display="always" Required="true" Mask="false">/dev/ttyACM0</Config>
   <Config Name="Serial Device Passthrough" Target="/dev/ttyACM0" Default="/dev/ttyACM0" Description="Passthrough for the LCD USB UART device." Type="Device" Display="always" Required="true" Mask="false">/dev/ttyACM0</Config>
   <Config Name="Panel Rotation Interval (seconds)" Target="SWITCH_TIME" Default="30" Description="Number of seconds each panel is displayed before rotating to the next panel." Type="Variable" Display="always" Required="false" Mask="false">30</Config>

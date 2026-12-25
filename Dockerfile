@@ -69,6 +69,9 @@ ENV DEVICE="/dev/ttyACM0" \
     AUTO_OFF_ON_STOP="true" \
     RUST_LOG="info"
 
+# Embedded WebUI management port
+EXPOSE 8744
+
 # Persistent configuration volume for custom panels and mappings
 VOLUME ["/config"]
 

@@ -73,19 +73,40 @@ fi
 # ------------------------------------------------------------------------------
 mkdir -p /config /tmp/sensors
 
+BUNDLED_ASSET_VERSION="2"
+ASSET_MARKER="/config/.bundled_assets_version"
+
 if [ ! -f /config/monitor.json ]; then
     log_info "Seeding default configuration templates to /config..."
     cp -r /app/default-cfg/* /config/ 2>/dev/null || true
+    echo "$BUNDLED_ASSET_VERSION" > "$ASSET_MARKER"
     chmod -R u+rwX,go+rX /config/ 2>/dev/null || true
-elif grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null || ! grep -q "unraid_array_summary" /config/monitor.json 2>/dev/null || (grep -A 10 "Disk 1 Temp" /config/monitor.json 2>/dev/null | grep -q '"fontSize": 24'); then
-    log_info "Detected outdated configuration in /config/monitor.json. Backing up to /config/monitor.json.bak and updating to latest layout..."
-    cp /config/monitor.json /config/monitor.json.bak
-    cp /app/default-cfg/monitor.json /config/monitor.json
-fi
+else
+    # Only migrate known v1 stock Chinese/legacy monitor.json layouts (do not clobber user edits)
+    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null; then
+        log_info "Detected legacy configuration in /config/monitor.json. Backing up to /config/monitor.json.bak and migrating..."
+        cp /config/monitor.json /config/monitor.json.bak
+        cp /app/default-cfg/monitor.json /config/monitor.json
+    fi
 
-# Ensure latest background images and graphics are copied to /config
-cp /app/default-cfg/*.jpg /config/ 2>/dev/null || true
-cp /app/default-cfg/*.png /config/ 2>/dev/null || true
+    # One-time upgrade of bundled background graphics when container asset version advances;
+    # otherwise only copy missing assets so user-customized images are preserved across reboots.
+    CURRENT_ASSET_VER=$(cat "$ASSET_MARKER" 2>/dev/null || echo "0")
+    if [ "$CURRENT_ASSET_VER" != "$BUNDLED_ASSET_VERSION" ]; then
+        log_info "Updating bundled background assets to version $BUNDLED_ASSET_VERSION..."
+        cp /app/default-cfg/*.jpg /config/ 2>/dev/null || true
+        cp /app/default-cfg/*.png /config/ 2>/dev/null || true
+        echo "$BUNDLED_ASSET_VERSION" > "$ASSET_MARKER"
+    else
+        for asset in /app/default-cfg/*.jpg /app/default-cfg/*.png; do
+            [ -e "$asset" ] || continue
+            base_name=$(basename "$asset")
+            if [ ! -f "/config/$base_name" ]; then
+                cp "$asset" "/config/$base_name" 2>/dev/null || true
+            fi
+        done
+    fi
+fi
 
 # Ensure sensor mappings exist in /config and update if legacy hardcoded mapping found
 if [ ! -d /config/sensor-mapping ]; then
@@ -97,40 +118,52 @@ elif [ -f /config/sensor-mapping/sysinfo-to-aoostar.cfg ] && (grep -q "enp100s0f
     cp /app/default-cfg/sensor-mapping/sysinfo-to-aoostar.cfg /config/sensor-mapping/sysinfo-to-aoostar.cfg
 fi
 
-# Ensure settings.json exists in /config
+# Ensure settings.json exists in /config (apply initial env var defaults only on first seed
+# so settings saved via the WebUI persist across container restarts)
 SETTINGS_FILE="/config/settings.json"
+sanitize_val() { printf '%s' "$1" | tr -cd 'A-Za-z0-9_.:-'; }
+
 if [ ! -f "$SETTINGS_FILE" ]; then
     if [ -f /app/default-cfg/settings.json ]; then
         log_info "Seeding default settings.json to /config/settings.json..."
         cp /app/default-cfg/settings.json "$SETTINGS_FILE"
-    fi
-fi
 
-# Apply any explicit environment variables to settings.json
-if [ -f "$SETTINGS_FILE" ]; then
-    if [ -n "${SLEEP_SCHEDULE_ENABLED:-}" ]; then
-        sed -i "s/\"sleepScheduleEnabled\": [a-z]*/\"sleepScheduleEnabled\": ${SLEEP_SCHEDULE_ENABLED}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${SLEEP_START_TIME:-}" ]; then
-        sed -i "s/\"sleepStartTime\": \"[^\"]*\"/\"sleepStartTime\": \"${SLEEP_START_TIME}\"/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${SLEEP_END_TIME:-}" ]; then
-        sed -i "s/\"sleepEndTime\": \"[^\"]*\"/\"sleepEndTime\": \"${SLEEP_END_TIME}\"/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${SLEEP_ON_STANDBY:-}" ]; then
-        sed -i "s/\"sleepOnAllDisksStandby\": [a-z]*/\"sleepOnAllDisksStandby\": ${SLEEP_ON_STANDBY}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${STANDBY_DELAY:-}" ]; then
-        sed -i "s/\"standbyDelaySeconds\": [0-9]*/\"standbyDelaySeconds\": ${STANDBY_DELAY}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${TEMP_UNIT:-}" ]; then
-        sed -i "s/\"tempUnit\": \"[^\"]*\"/\"tempUnit\": \"${TEMP_UNIT}\"/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${SWITCH_TIME:-}" ]; then
-        sed -i "s/\"switchTime\": [0-9]*/\"switchTime\": ${SWITCH_TIME}/g" "$SETTINGS_FILE" 2>/dev/null || true
-    fi
-    if [ -n "${REFRESH_INTERVAL:-}" ]; then
-        sed -i "s/\"refreshInterval\": [0-9]*/\"refreshInterval\": ${REFRESH_INTERVAL}/g" "$SETTINGS_FILE" 2>/dev/null || true
+        if [ -n "${SLEEP_SCHEDULE_ENABLED:-}" ]; then
+            val=$(sanitize_val "$SLEEP_SCHEDULE_ENABLED")
+            sed -i "s|\"sleepScheduleEnabled\": [a-z]*|\"sleepScheduleEnabled\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${SLEEP_START_TIME:-}" ]; then
+            val=$(sanitize_val "$SLEEP_START_TIME")
+            sed -i "s|\"sleepStartTime\": \"[^\"]*\"|\"sleepStartTime\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${SLEEP_END_TIME:-}" ]; then
+            val=$(sanitize_val "$SLEEP_END_TIME")
+            sed -i "s|\"sleepEndTime\": \"[^\"]*\"|\"sleepEndTime\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${SLEEP_ON_STANDBY:-}" ]; then
+            val=$(sanitize_val "$SLEEP_ON_STANDBY")
+            sed -i "s|\"sleepOnAllDisksStandby\": [a-z]*|\"sleepOnAllDisksStandby\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${STANDBY_DELAY:-}" ]; then
+            val=$(sanitize_val "$STANDBY_DELAY")
+            sed -i "s|\"standbyDelaySeconds\": [0-9]*|\"standbyDelaySeconds\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${TEMP_UNIT:-}" ]; then
+            val=$(sanitize_val "$TEMP_UNIT")
+            sed -i "s|\"tempUnit\": \"[^\"]*\"|\"tempUnit\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${SWITCH_TIME:-}" ]; then
+            val=$(sanitize_val "$SWITCH_TIME")
+            sed -i "s|\"switchTime\": [0-9]*|\"switchTime\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${REFRESH_INTERVAL:-}" ]; then
+            val=$(sanitize_val "$REFRESH_INTERVAL")
+            sed -i "s|\"refreshInterval\": [0-9]*|\"refreshInterval\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
+        if [ -n "${NETWORK_INTERFACE:-}" ]; then
+            val=$(sanitize_val "$NETWORK_INTERFACE")
+            sed -i "s|\"interface\": \"[^\"]*\"|\"interface\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
+        fi
     fi
 fi
 
@@ -179,14 +212,13 @@ if [ "${ENABLE_SYSINFO:-true}" = "true" ]; then
 
     if [ -f "$SETTINGS_FILE" ]; then
         SYSINFO_ARGS+=("--settings" "$SETTINGS_FILE")
-    fi
-
-    if [ -n "${NETWORK_INTERFACE:-}" ]; then
-        SYSINFO_ARGS+=("--network-interface" "$NETWORK_INTERFACE")
-    fi
-
-    if [ -n "${TEMP_UNIT:-}" ]; then
-        SYSINFO_ARGS+=("--temp-unit" "$TEMP_UNIT")
+    else
+        if [ -n "${NETWORK_INTERFACE:-}" ]; then
+            SYSINFO_ARGS+=("--network-interface" "$NETWORK_INTERFACE")
+        fi
+        if [ -n "${TEMP_UNIT:-}" ]; then
+            SYSINFO_ARGS+=("--temp-unit" "$TEMP_UNIT")
+        fi
     fi
 
     log_info "Starting aster-sysinfo metrics collector (${SYSINFO_ARGS[*]})..."
@@ -247,9 +279,12 @@ while true; do
     /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" &
     ASTERCTL_PID=$!
 
-    # Wait for asterctl process
-    wait "$ASTERCTL_PID" || true
-    EXIT_CODE=$?
+    # Wait for asterctl process without losing its real exit code under set -e
+    if wait "$ASTERCTL_PID"; then
+        EXIT_CODE=0
+    else
+        EXIT_CODE=$?
+    fi
 
     log_warn "asterctl process exited with code $EXIT_CODE."
     

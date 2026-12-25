@@ -130,28 +130,34 @@ pub struct MonitorConfig {
 
 impl MonitorConfig {
     pub fn get_next_active_panel(&mut self) -> Option<&Panel> {
-        let mut active_panel_idx = self.active_panel_idx.unwrap_or(0) + 1;
-        if active_panel_idx > self.panels.len() {
-            active_panel_idx = 1;
-        }
+        self.get_next_active_panel_with_id().map(|(_, panel)| panel)
+    }
 
-        for (index, active) in self
-            .active_panels
-            .iter()
-            .filter(|&active| *active > 0)
-            .enumerate()
-        {
-            if *active > self.panels.len() as u32 {
+    pub fn get_next_active_panel_with_id(&mut self) -> Option<(u32, &Panel)> {
+        let mut valid_active = Vec::with_capacity(self.active_panels.len());
+        for &active in &self.active_panels {
+            if active == 0 {
+                continue;
+            }
+            if active > self.panels.len() as u32 {
                 warn!("Ignoring invalid active panel {active}");
                 continue;
             }
-            if index + 1 == active_panel_idx {
-                self.active_panel_idx = Some(active_panel_idx);
-                return Some(&self.panels[*active as usize - 1]);
-            }
+            valid_active.push(active);
         }
 
-        None
+        if valid_active.is_empty() {
+            return None;
+        }
+
+        let next_idx = match self.active_panel_idx {
+            Some(curr) if curr < valid_active.len() => curr + 1,
+            _ => 1,
+        };
+
+        self.active_panel_idx = Some(next_idx);
+        let panel_id = valid_active[next_idx - 1];
+        Some((panel_id, &self.panels[panel_id as usize - 1]))
     }
 
     /// Adds a custom panel to the application and maps sensor labels if applicable.
@@ -832,6 +838,33 @@ mod tests {
         assert!(is_time_in_range(t2, "23:00", "07:00"));
         assert!(!is_time_in_range(t3, "23:00", "07:00"));
         assert!(!is_time_in_range(t4, "23:00", "07:00"));
+    }
+
+    #[test]
+    fn test_get_next_active_panel_subset_and_shrink() {
+        let json = r#"{
+            "setup": { "switchTime": "30", "refresh": 1 },
+            "mianban": [1, 3],
+            "diy": [
+                { "name": "p1", "img": "p1.jpg", "sensor": [] },
+                { "name": "p2", "img": "p2.jpg", "sensor": [] },
+                { "name": "p3", "img": "p3.jpg", "sensor": [] }
+            ]
+        }"#;
+        let mut cfg: MonitorConfig = serde_json::from_str(json).unwrap();
+
+        // Non-contiguous subset [1, 3] should cycle cleanly without returning None
+        assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 1);
+        assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 3);
+        assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 1);
+        assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 3);
+
+        // Expand to [1, 2, 3], advance to index 3, then shrink at runtime to [2]
+        cfg.active_panels = vec![1, 2, 3];
+        assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 3);
+        cfg.active_panels = vec![2];
+        assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 2);
+        assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 2);
     }
 }
 
