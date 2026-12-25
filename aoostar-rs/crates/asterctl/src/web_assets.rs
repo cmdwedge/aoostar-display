@@ -295,6 +295,47 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     }
     .checkbox-item input { cursor: pointer; }
 
+    .radio-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .radio-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #101520;
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      cursor: pointer;
+    }
+    .radio-item-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .radio-item input[type="radio"] {
+      accent-color: var(--cyan);
+      cursor: pointer;
+      width: 16px;
+      height: 16px;
+    }
+    .radio-item select {
+      width: auto;
+      min-width: 155px;
+      padding: 6px 10px;
+    }
+    .active-iface-tag {
+      font-size: 12px;
+      color: var(--cyan);
+      background: rgba(0, 229, 255, 0.12);
+      padding: 3px 8px;
+      border-radius: 10px;
+      font-weight: 600;
+    }
+
     /* Floating Save Bar */
     .save-bar {
       position: sticky;
@@ -434,9 +475,35 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
 
           <div class="form-group">
-            <label for="net-iface">Network Interface</label>
-            <input type="text" id="net-iface" placeholder="auto">
-            <p class="hint">Use "auto" to monitor highest active 10GbE port, or pin to eth0, eth1, br0, bond0.</p>
+            <label>Network Interface</label>
+            <div class="radio-group">
+              <label class="radio-item">
+                <div class="radio-item-left">
+                  <input type="radio" name="net-mode" id="net-mode-auto" value="auto" checked>
+                  <div>
+                    <strong>Auto</strong>
+                    <div class="hint">Track highest active 10GbE / LAN port</div>
+                  </div>
+                </div>
+                <span class="active-iface-tag" id="auto-iface-badge">Active: --</span>
+              </label>
+
+              <div class="radio-item" onclick="document.getElementById('net-mode-pin').checked = true;">
+                <label class="radio-item-left" for="net-mode-pin" style="cursor:pointer;">
+                  <input type="radio" name="net-mode" id="net-mode-pin" value="pin">
+                  <div>
+                    <strong>Pin Interface</strong>
+                    <div class="hint">Lock throughput &amp; IP to one adapter</div>
+                  </div>
+                </label>
+                <select id="net-iface-select" onchange="document.getElementById('net-mode-pin').checked = true;">
+                  <option value="br0">br0</option>
+                  <option value="bond0">bond0</option>
+                  <option value="eth0">eth0</option>
+                  <option value="eth1">eth1</option>
+                </select>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -510,6 +577,49 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
   <script>
     let currentSettings = {};
+    let knownInterfaces = new Set(['br0', 'bond0', 'eth0', 'eth1']);
+
+    function syncInterfaceDropdown(sensors) {
+      const select = document.getElementById('net-iface-select');
+      const prevValue = select.value || (currentSettings.network && currentSettings.network.interface !== 'auto' ? currentSettings.network.interface : '');
+
+      if (sensors) {
+        Object.keys(sensors).forEach((key) => {
+          const m = key.match(/^network_(.+)_total_received_bytes$/);
+          if (m && m[1]) {
+            knownInterfaces.add(m[1]);
+          }
+        });
+      }
+      if (prevValue && prevValue !== 'auto') {
+        knownInterfaces.add(prevValue);
+      }
+
+      const priority = ['br0', 'bond0', 'eth0', 'eth1'];
+      const sorted = Array.from(knownInterfaces).sort((a, b) => {
+        const ia = priority.indexOf(a);
+        const ib = priority.indexOf(b);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a.localeCompare(b);
+      });
+
+      select.innerHTML = '';
+      sorted.forEach((iface) => {
+        const opt = document.createElement('option');
+        opt.value = iface;
+        const ip = sensors && sensors['network_' + iface + '_address0'];
+        opt.textContent = ip ? iface + ' (' + ip + ')' : iface;
+        select.appendChild(opt);
+      });
+
+      if (prevValue && prevValue !== 'auto' && sorted.includes(prevValue)) {
+        select.value = prevValue;
+      } else if (sensors && sensors.net_interface && sorted.includes(sensors.net_interface)) {
+        select.value = sensors.net_interface;
+      }
+    }
 
     async function loadStatus() {
       try {
@@ -543,6 +653,10 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           document.getElementById('stat-up').textContent = s.net_upload_speed || '--';
           document.getElementById('stat-down').textContent = s.net_download_speed || '--';
           document.getElementById('stat-array').textContent = s.unraid_array_summary || '--';
+          if (s.net_interface) {
+            document.getElementById('auto-iface-badge').textContent = 'Active: ' + s.net_interface;
+          }
+          syncInterfaceDropdown(s);
           
           if (s.unraid_all_disks_standby === 'true') {
             document.getElementById('stat-standby').textContent = 'All Standby';
@@ -573,7 +687,16 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         document.getElementById('switch-time').value = g.switchTime || 30;
         document.getElementById('switch-time-val').textContent = (g.switchTime || 30) + 's';
         document.getElementById('temp-unit').value = g.tempUnit || 'C';
-        document.getElementById('net-iface').value = n.interface || 'auto';
+
+        const savedIface = (n.interface || 'auto').trim();
+        if (!savedIface || savedIface === 'auto') {
+          document.getElementById('net-mode-auto').checked = true;
+        } else {
+          knownInterfaces.add(savedIface);
+          syncInterfaceDropdown(null);
+          document.getElementById('net-mode-pin').checked = true;
+          document.getElementById('net-iface-select').value = savedIface;
+        }
 
         const activePanels = g.activePanels || [1, 2, 3];
         document.getElementById('panel-1').checked = activePanels.includes(1);
@@ -612,7 +735,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           activePanels: activePanels
         },
         network: {
-          interface: document.getElementById('net-iface').value.trim() || 'auto'
+          interface: document.getElementById('net-mode-auto').checked
+            ? 'auto'
+            : (document.getElementById('net-iface-select').value || 'auto')
         },
         power: {
           sleepScheduleEnabled: document.getElementById('sleep-schedule').checked,

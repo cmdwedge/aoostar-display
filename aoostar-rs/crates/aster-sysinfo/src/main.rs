@@ -1069,6 +1069,23 @@ pub fn format_disk_summary(used_bytes: u64, size_bytes: u64) -> String {
     }
 }
 
+/// Format parity disk size compactly (e.g. "Parity 15T" or "Parity 500G")
+pub fn format_parity_summary(size_bytes: u64) -> String {
+    const TB: f64 = 1_099_511_627_776.0;
+    const GB: f64 = 1_073_741_824.0;
+
+    let total_tb = size_bytes as f64 / TB;
+    let total_gb = size_bytes as f64 / GB;
+
+    if total_tb >= 1.0 {
+        format!("Parity {:.0}T", total_tb.round())
+    } else if total_gb >= 1.0 {
+        format!("Parity {:.0}G", total_gb.round())
+    } else {
+        format!("Parity {:.0}M", size_bytes as f64 / 1_048_576.0)
+    }
+}
+
 fn update_unraid_storage_sensors(
     sensors: &mut HashMap<String, String>,
     use_smartctl: bool,
@@ -1194,8 +1211,8 @@ fn update_unraid_storage_sensors(
             add_sensor(sensors, format!("storage_hdd[{idx}]_total_used_bytes"), used_bytes);
             add_sensor(sensors, format!("storage_hdd[{idx}]_total_used"), format_bytes(used_bytes));
 
-            let summary_str = if disk_key == "parity" {
-                format_bytes(size_bytes)
+            let summary_str = if disk_key == "parity" && size_bytes > 0 {
+                format_parity_summary(size_bytes)
             } else if size_bytes > 0 {
                 format_disk_summary(used_bytes, size_bytes)
             } else {
@@ -1748,6 +1765,10 @@ mod tests {
         let used_226g = 226 * 1_073_741_824;
         let size_2t = 2 * 1_099_511_627_776;
         assert_eq!(format_disk_summary(used_226g, size_2t), "226G/2T");
+
+        // Parity drive formatting (16 TB decimal = ~14.55 TiB -> "Parity 15T")
+        let parity_16tb_decimal = 16_000_000_000_000_u64;
+        assert_eq!(format_parity_summary(parity_16tb_decimal), "Parity 15T");
     }
 
     #[test]

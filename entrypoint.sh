@@ -73,7 +73,7 @@ fi
 # ------------------------------------------------------------------------------
 mkdir -p /config /tmp/sensors
 
-BUNDLED_ASSET_VERSION="2"
+BUNDLED_ASSET_VERSION="3"
 ASSET_MARKER="/config/.bundled_assets_version"
 
 if [ ! -f /config/monitor.json ]; then
@@ -82,9 +82,9 @@ if [ ! -f /config/monitor.json ]; then
     echo "$BUNDLED_ASSET_VERSION" > "$ASSET_MARKER"
     chmod -R u+rwX,go+rX /config/ 2>/dev/null || true
 else
-    # Only migrate known v1 stock Chinese/legacy monitor.json layouts (do not clobber user edits)
-    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null; then
-        log_info "Detected legacy configuration in /config/monitor.json. Backing up to /config/monitor.json.bak and migrating..."
+    # Migrate known legacy or pre-v3 Panel 3 layout coordinates once (backing up to .bak)
+    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "unraid_array_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 345'; then
+        log_info "Updating /config/monitor.json to polished Panel 3 layout (backup saved to /config/monitor.json.bak)..."
         cp /config/monitor.json /config/monitor.json.bak
         cp /app/default-cfg/monitor.json /config/monitor.json
     fi
