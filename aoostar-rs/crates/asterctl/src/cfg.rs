@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2025 Markus Zehnder
+// SPDX-FileCopyrightText: Copyright (c) 2026 cmdwedge (container and WebUI integration)
 
 //! AOOSTAR-X json configuration file format.
 //!
@@ -158,6 +159,24 @@ impl MonitorConfig {
         self.active_panel_idx = Some(next_idx);
         let panel_id = valid_active[next_idx - 1];
         Some((panel_id, &self.panels[panel_id as usize - 1]))
+    }
+
+    /// Set the panels to rotate through. Panels which are not defined in the configuration are ignored.
+    ///
+    /// Falls back to all available panels if nothing valid remains: an invalid setting must neither
+    /// stop the display nor the WebUI, which is required to correct the setting.
+    pub fn set_active_panels(&mut self, active_panels: &[u32]) {
+        let count = self.panels.len() as u32;
+        let (valid, invalid): (Vec<u32>, Vec<u32>) =
+            active_panels.iter().partition(|&&p| p > 0 && p <= count);
+        if !invalid.is_empty() {
+            warn!("Ignoring undefined panels {invalid:?}, available: 1-{count}");
+        }
+        self.active_panels = if valid.is_empty() {
+            (1..=count).collect()
+        } else {
+            valid
+        };
     }
 
     /// Adds a custom panel to the application and maps sensor labels if applicable.
@@ -617,7 +636,7 @@ where
     D: Deserializer<'de>,
 {
     let option = Option::<String>::deserialize(deserializer)?;
-    Ok(option.and_then(|s| if s.trim().is_empty() { None } else { Some(s) }))
+    Ok(option.filter(|s| !s.trim().is_empty()))
 }
 
 fn f32_as_rounded_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
@@ -631,6 +650,7 @@ where
 /// Global settings loaded from settings.json
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct Settings {
     #[serde(default)]
     pub general: GeneralSettings,
@@ -644,19 +664,6 @@ pub struct Settings {
     pub docker: DockerSettings,
     #[serde(default)]
     pub vms: VmSettings,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            general: GeneralSettings::default(),
-            network: NetworkSettings::default(),
-            sensors: SensorsSettings::default(),
-            power: PowerSettings::default(),
-            docker: DockerSettings::default(),
-            vms: VmSettings::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -778,13 +785,30 @@ impl Default for PowerSettings {
     }
 }
 
-fn default_web_port() -> u16 { 8744 }
-fn default_switch_time() -> u32 { 30 }
-fn default_refresh_interval() -> u32 { 1 }
-fn default_temp_unit() -> String { "C".to_string() }
-fn default_date_format() -> String { "DD/MM".to_string() }
-fn default_time_format() -> String { "24h".to_string() }
-fn default_active_panels() -> Vec<u32> { vec![1, 2, 3, 4] }
+/// Maximum panel redraw interval in seconds. Settings are only checked between redraws.
+pub const MAX_REFRESH_INTERVAL: u32 = 60;
+
+fn default_web_port() -> u16 {
+    8744
+}
+fn default_switch_time() -> u32 {
+    30
+}
+fn default_refresh_interval() -> u32 {
+    1
+}
+fn default_temp_unit() -> String {
+    "C".to_string()
+}
+fn default_date_format() -> String {
+    "DD/MM".to_string()
+}
+fn default_time_format() -> String {
+    "24h".to_string()
+}
+fn default_active_panels() -> Vec<u32> {
+    vec![1, 2, 3, 4]
+}
 
 /// Format the current local date and time for Panel 1 using the global settings dropdowns.
 pub fn format_display_datetime(
@@ -809,50 +833,148 @@ pub fn format_display_datetime(
 
     format!("{date_part}  {time_part}")
 }
-fn default_interface() -> String { "auto".to_string() }
-fn default_sensor_refresh() -> u16 { 2 }
-fn default_disk_refresh() -> u16 { 60 }
-fn default_sleep_start() -> String { "23:00".to_string() }
-fn default_sleep_end() -> String { "07:00".to_string() }
-fn default_standby_delay() -> u64 { 300 }
-fn default_true() -> bool { true }
-fn default_network_wake_threshold() -> u64 { 5_242_880 }
+fn default_interface() -> String {
+    "auto".to_string()
+}
+fn default_sensor_refresh() -> u16 {
+    2
+}
+fn default_disk_refresh() -> u16 {
+    10
+}
+fn default_sleep_start() -> String {
+    "23:00".to_string()
+}
+fn default_sleep_end() -> String {
+    "07:00".to_string()
+}
+fn default_standby_delay() -> u64 {
+    300
+}
+fn default_true() -> bool {
+    true
+}
+fn default_network_wake_threshold() -> u64 {
+    5_242_880
+}
+
+impl Settings {
+    /// Validate settings received from the WebUI before they are stored.
+    ///
+    /// # Arguments
+    ///
+    /// * `panel_count`: number of defined panels.
+    ///
+    /// returns: a user-readable error message if there's an invalid value.
+    pub fn validate(&self, panel_count: usize) -> Result<(), String> {
+        fn check_range(name: &str, value: u64, min: u64, max: u64) -> Result<(), String> {
+            if (min..=max).contains(&value) {
+                Ok(())
+            } else {
+                Err(format!("{name} must be between {min} and {max}"))
+            }
+        }
+
+        let general = &self.general;
+        if general.active_panels.is_empty() {
+            return Err("activePanels must not be empty".into());
+        }
+        for panel in &general.active_panels {
+            check_range("activePanels", *panel as u64, 1, panel_count as u64)?;
+        }
+        check_range("webPort", general.web_port as u64, 1, 65535)?;
+        check_range("switchTime", general.switch_time as u64, 1, 86400)?;
+        check_range(
+            "refreshInterval",
+            general.refresh_interval as u64,
+            1,
+            MAX_REFRESH_INTERVAL as u64,
+        )?;
+        if !matches!(general.temp_unit.as_str(), "C" | "F") {
+            return Err("tempUnit must be C or F".into());
+        }
+
+        let interface = &self.network.interface;
+        if interface.is_empty()
+            || interface.len() > 64
+            || !interface
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.:@-".contains(c))
+        {
+            return Err("interface is not a valid network interface name".into());
+        }
+
+        check_range(
+            "sensorRefreshSeconds",
+            self.sensors.sensor_refresh_seconds as u64,
+            1,
+            300,
+        )?;
+        check_range(
+            "diskRefreshSeconds",
+            self.sensors.disk_refresh_seconds as u64,
+            1,
+            3600,
+        )?;
+
+        for time in [&self.power.sleep_start_time, &self.power.sleep_end_time] {
+            if parse_time(time).is_none() {
+                return Err(format!("Invalid time '{time}', expected HH:MM"));
+            }
+        }
+        check_range(
+            "standbyDelaySeconds",
+            self.power.standby_delay_seconds,
+            0,
+            86400,
+        )?;
+
+        Ok(())
+    }
+
+    pub fn is_fahrenheit(&self) -> bool {
+        self.general.temp_unit.to_uppercase().starts_with('F')
+    }
+}
+
+/// Read and parse the settings file.
+pub fn read_settings<P: AsRef<Path>>(path: P) -> anyhow::Result<Settings> {
+    let file = fs::File::open(path)?;
+    Ok(serde_json::from_reader(BufReader::new(file))?)
+}
 
 pub fn load_settings<P: AsRef<Path>>(path: P) -> Settings {
     let path = path.as_ref();
     if !path.is_file() {
-        info!("Settings file {:?} not found, using default configuration", path);
+        info!(
+            "Settings file {:?} not found, using default configuration",
+            path
+        );
         return Settings::default();
     }
-    match fs::File::open(path) {
-        Ok(file) => {
-            let reader = BufReader::new(file);
-            match serde_json::from_reader(reader) {
-                Ok(settings) => {
-                    info!("Successfully loaded settings from {:?}", path);
-                    settings
-                }
-                Err(e) => {
-                    warn!("Failed to parse settings file {:?}: {e}. Using defaults.", path);
-                    Settings::default()
-                }
-            }
+    match read_settings(path) {
+        Ok(settings) => {
+            info!("Successfully loaded settings from {:?}", path);
+            settings
         }
         Err(e) => {
-            warn!("Failed to open settings file {:?}: {e}. Using defaults.", path);
+            warn!(
+                "Failed to load settings file {:?}: {e}. Using defaults.",
+                path
+            );
             Settings::default()
         }
     }
 }
 
-pub fn is_time_in_range(now: chrono::NaiveTime, start_str: &str, end_str: &str) -> bool {
-    let parse_time = |s: &str| -> Option<chrono::NaiveTime> {
-        let trimmed = s.trim();
-        chrono::NaiveTime::parse_from_str(trimmed, "%H:%M")
-            .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S"))
-            .ok()
-    };
+fn parse_time(s: &str) -> Option<chrono::NaiveTime> {
+    let trimmed = s.trim();
+    chrono::NaiveTime::parse_from_str(trimmed, "%H:%M")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S"))
+        .ok()
+}
 
+pub fn is_time_in_range(now: chrono::NaiveTime, start_str: &str, end_str: &str) -> bool {
     let (Some(start), Some(end)) = (parse_time(start_str), parse_time(end_str)) else {
         return false;
     };
@@ -920,14 +1042,70 @@ mod tests {
     }
 
     #[test]
+    fn test_set_active_panels_ignores_undefined_panels() {
+        let json = r#"{
+            "setup": { "switchTime": "30", "refresh": 1 },
+            "mianban": [1],
+            "diy": [
+                { "name": "p1", "img": "p1.jpg", "sensor": [] },
+                { "name": "p2", "img": "p2.jpg", "sensor": [] }
+            ]
+        }"#;
+        let mut cfg: MonitorConfig = serde_json::from_str(json).unwrap();
+        cfg.set_active_panels(&[0, 2, 99]);
+        assert_eq!(cfg.active_panels, vec![2]);
+        cfg.set_active_panels(&[99]);
+        assert_eq!(cfg.active_panels, vec![1, 2]);
+        assert!(cfg.get_next_active_panel().is_some());
+        cfg.set_active_panels(&[]);
+        assert_eq!(cfg.active_panels, vec![1, 2]);
+    }
+
+    #[test]
+    fn test_validate_settings() {
+        assert_eq!(Settings::default().validate(5), Ok(()));
+        // default configuration has 4 active panels
+        assert!(Settings::default().validate(3).is_err());
+
+        let invalid = |change: fn(&mut Settings)| {
+            let mut settings = Settings::default();
+            change(&mut settings);
+            assert!(settings.validate(5).is_err(), "{settings:?}");
+        };
+        invalid(|s| s.general.active_panels = vec![]);
+        invalid(|s| s.general.active_panels = vec![1, 99]);
+        invalid(|s| s.general.active_panels = vec![0]);
+        invalid(|s| s.general.switch_time = 0);
+        invalid(|s| s.general.refresh_interval = u32::MAX);
+        invalid(|s| s.general.temp_unit = "K".into());
+        invalid(|s| s.general.web_port = 0);
+        invalid(|s| s.network.interface = "eth0\"".into());
+        invalid(|s| s.sensors.disk_refresh_seconds = 0);
+        invalid(|s| s.power.sleep_start_time = "25:00".into());
+    }
+
+    #[test]
     fn test_format_display_datetime() {
         use chrono::TimeZone;
-        let dt = chrono::Local.with_ymd_and_hms(2026, 12, 26, 14, 5, 9).unwrap();
+        let dt = chrono::Local
+            .with_ymd_and_hms(2026, 12, 26, 14, 5, 9)
+            .unwrap();
         assert_eq!(format_display_datetime(&dt, "DD/MM", "24h"), "26/12  14:05");
-        assert_eq!(format_display_datetime(&dt, "MM/DD/YY", "24h"), "12/26/26  14:05");
-        assert_eq!(format_display_datetime(&dt, "DD/MM/YY", "12h"), "26/12/26  2:05 PM");
-        assert_eq!(format_display_datetime(&dt, "YYYY-MM-DD", "24h_sec"), "2026-12-26  14:05:09");
-        assert_eq!(format_display_datetime(&dt, "DD MMM", "24h"), "26 Dec  14:05");
+        assert_eq!(
+            format_display_datetime(&dt, "MM/DD/YY", "24h"),
+            "12/26/26  14:05"
+        );
+        assert_eq!(
+            format_display_datetime(&dt, "DD/MM/YY", "12h"),
+            "26/12/26  2:05 PM"
+        );
+        assert_eq!(
+            format_display_datetime(&dt, "YYYY-MM-DD", "24h_sec"),
+            "2026-12-26  14:05:09"
+        );
+        assert_eq!(
+            format_display_datetime(&dt, "DD MMM", "24h"),
+            "26 Dec  14:05"
+        );
     }
 }
-

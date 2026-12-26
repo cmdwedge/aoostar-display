@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  # called by the publish workflow
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libudev-dev shellcheck
+
+      - name: Shellcheck
+        run: shellcheck entrypoint.sh scripts/*.sh
+
+      - name: Verify default configuration files
+        run: |
+          diff -r config aoostar-rs/cfg
+          cd aoostar-rs/cfg
+          # all current files must be known, otherwise they can't be updated in the next release
+          find . -type f -printf '%P\n' | while read -r file; do
+            sha256sum "$file" | grep -qxFf - ../../stock-config.sha256 \
+              || { echo "::error::$file: run scripts/update-stock-checksums.sh"; exit 1; }
+          done
+
+      - name: Rustfmt
+        working-directory: aoostar-rs
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: aoostar-rs
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        working-directory: aoostar-rs
+        run: cargo test --workspace --locked
+
+      - name: Verify third-party licenses
+        run: python3 scripts/third-party-licenses.py --check
+
+  audit:
+    name: Security
+    uses: ./.github/workflows/audit.yml
+
+  image:
+    name: Build and start container image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: false
+          load: true
+          tags: aoostar-display:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start container
+        run: |
+          docker run -d --name ci -p 8744:8744 -e SWITCH_TIME=77 aoostar-display:ci
+          sleep 10
+          docker logs ci
+          # There is no display in CI: the WebUI must be available nevertheless
+          curl -sSf http://localhost:8744/api/status | grep -q '"display_connected":false'
+          curl -sSf -o preview.jpg http://localhost:8744/api/preview && file preview.jpg | grep JPEG
+          docker exec ci pgrep aster-sysinfo
+          docker exec ci grep -q '"switchTime": 77' /config/settings.json
+          docker exec ci grep -q '^cpu_' /tmp/sensors/values.txt
+          docker exec ci test -s /usr/share/licenses/aoostar-display/THIRD-PARTY-LICENSES.txt
+          docker stop ci
+          test "$(docker inspect -f '{{.State.ExitCode}}' ci)" = 0

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2025 Markus Zehnder
+// SPDX-FileCopyrightText: Copyright (c) 2026 cmdwedge (container and WebUI integration)
 
 //! Sensor panel rendering logic. Create an RGBa image from a panel configuration and sensor values.
 
@@ -51,6 +52,7 @@ pub struct PanelRenderer {
     save_progress_layer: bool,
     img_save_path: PathBuf,
     img_suffix: Option<String>,
+    fahrenheit: bool,
 }
 
 impl PanelRenderer {
@@ -74,7 +76,16 @@ impl PanelRenderer {
             save_progress_layer: false,
             img_save_path: PathBuf::from("out"),
             img_suffix: None,
+            fahrenheit: false,
         }
+    }
+
+    /// Display Fahrenheit instead of Celsius units.
+    ///
+    /// The panel configuration contains fixed Celsius units. This only affects the unit: sensor values
+    /// must already be provided in Fahrenheit.
+    pub fn set_fahrenheit(&mut self, fahrenheit: bool) {
+        self.fahrenheit = fahrenheit;
     }
 
     /// For debugging: save rendered panel image as .PNG graphic for inspection.
@@ -166,11 +177,14 @@ impl PanelRenderer {
 
         for sensor in &panel.sensor {
             let value = values.get(&sensor.label).cloned();
-            let unit = values
+            let mut unit = values
                 .get(&format!("{}#unit", sensor.label))
                 .cloned()
                 .or_else(|| sensor.unit.clone())
                 .unwrap_or_default();
+            if self.fahrenheit {
+                unit = unit.replace('℃', "℉").replace("°C", "°F");
+            }
 
             if let Some(value) = value {
                 self.render_sensor(&mut background, sensor, &value, &unit)?;

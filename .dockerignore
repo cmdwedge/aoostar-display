@@ -3,5 +3,5 @@
 *.zip
 temp-*
 aoostar-wtr-max-truenas-display
-target
+**/target
 out

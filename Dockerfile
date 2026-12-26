@@ -19,7 +19,7 @@ WORKDIR /build
 COPY aoostar-rs/ /build/
 
 # Build release binaries for all workspace members (asterctl, aster-sysinfo, asterctl-lcd)
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # ------------------------------------------------------------------------------
 # Stage 2: Runtime Stage (Minimal Alpine Linux)
@@ -52,6 +52,11 @@ COPY --from=builder /build/target/release/aster-sysinfo /usr/local/bin/aster-sys
 # Copy fonts and default configuration templates
 COPY aoostar-rs/fonts/ /app/fonts/
 COPY aoostar-rs/cfg/ /app/default-cfg/
+
+COPY stock-config.sha256 /app/
+
+# License texts must be distributed together with the binaries
+COPY LICENSE-MIT LICENSE-APACHE NOTICE THIRD-PARTY-LICENSES.txt /usr/share/licenses/aoostar-display/
 
 # Copy entrypoint script
 COPY entrypoint.sh /entrypoint.sh

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2025 Markus Zehnder
+// SPDX-FileCopyrightText: Copyright (c) 2026 cmdwedge (container and WebUI integration)
 
 #![forbid(non_ascii_idents)]
 #![deny(unsafe_code)]
 
 use asterctl::cfg::{MonitorConfig, Panel, load_custom_panel};
+use asterctl::display::DisplayConnection;
 use asterctl::render::PanelRenderer;
 use asterctl::sensors::{read_filter_file, read_key_value_file, start_file_slurper};
 use asterctl::{cfg, img, web};
@@ -28,7 +30,8 @@ use std::time::{Duration, Instant};
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    /// Serial device, for example, "/dev/cu.usbserial-AB0KOHLS". Takes priority over --usb option.
+    /// Serial device, for example, "/dev/cu.usbserial-AB0KOHLS". Takes priority over --usb option,
+    /// which is only used if the serial device cannot be opened.
     #[arg(short, long)]
     device: Option<String>,
 
@@ -102,35 +105,54 @@ struct Args {
     settings: Option<PathBuf>,
 }
 
+/// Options for opening the display
+struct DisplayOptions {
+    device: Option<String>,
+    usb: Option<String>,
+    write_only: bool,
+    simulate: bool,
+}
+
+impl DisplayOptions {
+    fn open(&self) -> anyhow::Result<AooScreen> {
+        let builder = || {
+            let mut builder = AooScreenBuilder::new();
+            builder.no_init_check(self.write_only);
+            builder
+        };
+        if self.simulate {
+            return builder().simulate();
+        }
+        match (&self.device, &self.usb) {
+            (Some(device), Some(usb)) => builder().open_device(device).or_else(|e| {
+                warn!("{e:#}");
+                builder().open_usb_id(usb)
+            }),
+            (Some(device), None) => builder().open_device(device),
+            (None, Some(usb)) => builder().open_usb_id(usb),
+            (None, None) => builder().open_default(),
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
 
     let args = Args::parse();
 
-    // initialize display with given UART port parameter
-    let mut builder = AooScreenBuilder::new();
-    builder.no_init_check(args.write_only);
-    let mut screen = if args.simulate {
-        builder.simulate()?
-    } else if let Some(device) = args.device {
-        builder.open_device(&device)?
-    } else if let Some(usb) = args.usb {
-        builder.open_usb_id(&usb)?
-    } else {
-        builder.open_default()?
+    let display_options = DisplayOptions {
+        device: args.device,
+        usb: args.usb,
+        write_only: args.write_only,
+        simulate: args.simulate,
     };
 
     // process simple commands
     if args.off {
-        screen.off()?;
-        return Ok(());
+        return display_options.open()?.off();
     } else if args.on {
-        screen.on()?;
-        return Ok(());
+        return display_options.open()?.on();
     }
-
-    // switch on screen for remaining commands
-    screen.init()?;
 
     if let Some(config) = args.config {
         info!("Starting sensor panel mode");
@@ -155,8 +177,9 @@ fn main() -> anyhow::Result<()> {
             }
         });
         let cfg = load_configuration(&config, &cfg_dir, args.panels, &mapping_cfg)?;
+        // The display is opened after starting the WebUI, which must also be available without a display
         run_sensor_panel(
-            &mut screen,
+            display_options,
             cfg,
             settings_path,
             cfg_dir,
@@ -166,6 +189,10 @@ fn main() -> anyhow::Result<()> {
         )?;
         return Ok(());
     }
+
+    // switch on screen for remaining commands
+    let mut screen = display_options.open()?;
+    screen.init()?;
 
     if let Some(image) = args.image {
         info!("Loading and displaying background image {image}...");
@@ -247,7 +274,7 @@ fn load_sensor_filter(mapping_cfg: &Path) -> anyhow::Result<Option<Vec<Regex>>> 
 }
 
 fn run_sensor_panel<B: Into<PathBuf>>(
-    screen: &mut AooScreen,
+    display_options: DisplayOptions,
     mut cfg: MonitorConfig,
     settings_path: PathBuf,
     config_dir: B,
@@ -279,14 +306,19 @@ fn run_sensor_panel<B: Into<PathBuf>>(
     let mut last_settings_mtime = fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
     let mut last_settings_check = Instant::now();
 
-    if !settings.general.active_panels.is_empty() {
-        cfg.active_panels = settings.general.active_panels.clone();
-    }
+    // an empty list in settings.json keeps the panels of the panel configuration
+    let active_panels = if settings.general.active_panels.is_empty() {
+        cfg.active_panels.clone()
+    } else {
+        settings.general.active_panels.clone()
+    };
+    cfg.set_active_panels(&active_panels);
 
     let latest_frame: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let active_panel_name = Arc::new(Mutex::new(String::new()));
     let switch_panel_signal = Arc::new(AtomicBool::new(false));
     let is_sleeping_flag = Arc::new(AtomicBool::new(false));
+    let display_connected = Arc::new(AtomicBool::new(false));
 
     let web_port = if let Ok(p) = std::env::var("WEB_PORT") {
         p.parse::<u16>().unwrap_or(settings.general.web_port)
@@ -294,26 +326,38 @@ fn run_sensor_panel<B: Into<PathBuf>>(
         settings.general.web_port
     };
 
+    let allowed_hosts = std::env::var("WEB_ALLOWED_HOSTS")
+        .unwrap_or_default()
+        .split([',', ' '])
+        .filter(|host| !host.is_empty())
+        .map(String::from)
+        .collect();
+
     web::start_web_server(web::WebServerConfig {
         port: web_port,
         settings_path: settings_path.clone(),
+        password: std::env::var("WEB_PASSWORD").ok().filter(|p| !p.is_empty()),
+        allowed_hosts,
+        panel_count: cfg.panels.len(),
         latest_frame: latest_frame.clone(),
         active_panel_name: active_panel_name.clone(),
         switch_panel_signal: switch_panel_signal.clone(),
         is_sleeping: is_sleeping_flag.clone(),
+        display_connected: display_connected.clone(),
         sensor_values: sensor_values.clone(),
     });
 
+    let mut display = DisplayConnection::new(move || display_options.open(), display_connected);
     let mut is_sleeping = false;
     let mut latched_standby_sleep = false;
     let mut all_standby_start: Option<Instant> = None;
 
+    let mut settings_reloaded = false;
+
     // panel switching loop
     loop {
-        if !settings.general.active_panels.is_empty()
-            && cfg.active_panels != settings.general.active_panels
-        {
-            cfg.active_panels = settings.general.active_panels.clone();
+        if std::mem::take(&mut settings_reloaded) && !settings.general.active_panels.is_empty() {
+            cfg.set_active_panels(&settings.general.active_panels);
         }
 
         let default_refresh = Duration::from_millis((cfg.setup.refresh * 1000f32) as u64);
@@ -329,11 +373,13 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             .get_next_active_panel_with_id()
             .ok_or(anyhow!("No active panel"))?;
 
-        info!("Switching panel {}: {}", current_panel_id, panel.friendly_name());
+        info!(
+            "Switching panel {}: {}",
+            current_panel_id,
+            panel.friendly_name()
+        );
         {
-            let mut name_lock = active_panel_name
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut name_lock = active_panel_name.lock().unwrap_or_else(|e| e.into_inner());
             *name_lock = format!("Panel {} ({})", current_panel_id, panel.friendly_name());
         }
         let panel_switch_time = Instant::now();
@@ -346,23 +392,41 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             // Check if settings.json changed on disk (every 2 seconds for fast live reload)
             if last_settings_check.elapsed() >= Duration::from_secs(2) {
                 last_settings_check = Instant::now();
-                if let Ok(m) = fs::metadata(&settings_path).and_then(|m| m.modified()) {
-                    if Some(m) != last_settings_mtime {
-                        info!("Settings file {:?} modified on disk, reloading...", settings_path);
-                        settings = cfg::load_settings(&settings_path);
-                        last_settings_mtime = Some(m);
-                        if !settings.general.active_panels.is_empty()
-                            && !settings.general.active_panels.contains(&current_panel_id)
-                        {
-                            // Current panel was disabled; switch immediately
-                            break;
+                if let Ok(m) = fs::metadata(&settings_path).and_then(|m| m.modified())
+                    && Some(m) != last_settings_mtime
+                {
+                    info!(
+                        "Settings file {:?} modified on disk, reloading...",
+                        settings_path
+                    );
+                    last_settings_mtime = Some(m);
+                    match cfg::read_settings(&settings_path) {
+                        Ok(new_settings) => {
+                            settings = new_settings;
+                            settings_reloaded = true;
+                            let active_panels = &settings.general.active_panels;
+                            if !active_panels.is_empty()
+                                && !active_panels.contains(&current_panel_id)
+                            {
+                                // Current panel was disabled; switch immediately
+                                break;
+                            }
+                        }
+                        // e.g. an editor is still writing the file
+                        Err(e) => {
+                            warn!("Keeping current settings, failed to load {settings_path:?}: {e}")
                         }
                     }
                 }
             }
 
             let refresh = if settings.general.refresh_interval > 0 {
-                Duration::from_secs(settings.general.refresh_interval as u64)
+                Duration::from_secs(
+                    settings
+                        .general
+                        .refresh_interval
+                        .min(cfg::MAX_REFRESH_INTERVAL) as u64,
+                )
             } else {
                 default_refresh
             };
@@ -378,9 +442,7 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             }
 
             // Read latest sensor data for rendering and power evaluation
-            let values = sensor_values
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let values = sensor_values.read().unwrap_or_else(|e| e.into_inner());
 
             // 1. Manual power override via /tmp/screen_power
             let manual_override = if let Ok(s) = fs::read_to_string("/tmp/screen_power") {
@@ -396,7 +458,11 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             // 2. Schedule evaluation
             let now_time = chrono::Local::now().time();
             let in_sleep_schedule = settings.power.sleep_schedule_enabled
-                && cfg::is_time_in_range(now_time, &settings.power.sleep_start_time, &settings.power.sleep_end_time);
+                && cfg::is_time_in_range(
+                    now_time,
+                    &settings.power.sleep_start_time,
+                    &settings.power.sleep_end_time,
+                );
 
             // 3. Disk spindown & wakeOnDiskActivity evaluation
             let all_disks_standby = values
@@ -419,18 +485,19 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                 }
             }
 
-            let in_standby_sleep = settings.power.sleep_on_all_disks_standby && latched_standby_sleep;
+            let in_standby_sleep =
+                settings.power.sleep_on_all_disks_standby && latched_standby_sleep;
 
             // 4. Network activity wake evaluation
             let mut network_traffic_active = false;
-            if settings.power.wake_on_network_activity {
-                if let Some(bytes_str) = values.get("net_default_bytes_per_sec").or_else(|| values.get("net_throughput_bytes")) {
-                    if let Ok(bytes) = bytes_str.parse::<u64>() {
-                        if bytes >= settings.power.network_wake_threshold_bytes {
-                            network_traffic_active = true;
-                        }
-                    }
-                }
+            if settings.power.wake_on_network_activity
+                && let Some(bytes_str) = values
+                    .get("net_default_bytes_per_sec")
+                    .or_else(|| values.get("net_throughput_bytes"))
+                && let Ok(bytes) = bytes_str.parse::<u64>()
+                && bytes >= settings.power.network_wake_threshold_bytes
+            {
+                network_traffic_active = true;
             }
 
             // Power state decision
@@ -456,14 +523,13 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                         "Display power: Entering sleep mode (schedule={}, standby={}). Turning off LCD backlight.",
                         in_sleep_schedule, in_standby_sleep
                     );
-                    if let Err(e) = screen.off() {
-                        error!("Error turning off screen: {e}");
-                    }
+                    display.set_backlight(false);
                     is_sleeping = true;
                     is_sleeping_flag.store(true, Ordering::Relaxed);
                 }
 
                 drop(values);
+                display.ensure_connected(false);
                 if switch_panel_signal.swap(false, Ordering::Relaxed) {
                     break;
                 }
@@ -473,10 +539,7 @@ fn run_sensor_panel<B: Into<PathBuf>>(
 
             if !should_sleep && is_sleeping {
                 info!("Display power: Waking up display. Turning on LCD backlight.");
-                if let Err(e) = screen.on() {
-                    error!("Error turning on screen: {e}");
-                }
-                screen.clear_cache();
+                display.set_backlight(true);
                 is_sleeping = false;
                 is_sleeping_flag.store(false, Ordering::Relaxed);
             }
@@ -523,19 +586,46 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                             .cloned()
                             .unwrap_or_default();
                         render_values.insert(format!("{slot_prefix}[{}]", card_idx * 2), name);
-                        render_values.insert(format!("{slot_prefix}[{}]", card_idx * 2 + 1), detail);
+                        render_values
+                            .insert(format!("{slot_prefix}[{}]", card_idx * 2 + 1), detail);
                     }
                 }
             }
 
-            update_panel(screen, &mut renderer, panel, &render_values, &latest_frame)?;
+            let is_fahrenheit = settings.is_fahrenheit();
+            renderer.set_fahrenheit(is_fahrenheit);
+            let unit = if is_fahrenheit { "℉" } else { "℃" };
+            render_values.insert("temperature_unit".to_string(), unit.to_string());
+            // The unit is placed next to the number, which is wider from 100 degrees
+            let is_wide = render_values
+                .get("temperature_cpu")
+                .and_then(|v| v.parse::<f32>().ok())
+                .is_some_and(|v| v.round() >= 100.0);
+            for (label, visible) in [
+                ("cpu_temperature_unit", !is_wide),
+                ("cpu_temperature_unit_wide", is_wide),
+            ] {
+                let value = if visible { unit } else { "" };
+                render_values.insert(label.to_string(), value.to_string());
+            }
+
+            display.ensure_connected(true);
+            update_panel(
+                &mut display,
+                &mut renderer,
+                panel,
+                &render_values,
+                &latest_frame,
+            );
 
             let elapsed = upd_start_time.elapsed();
             if refresh > elapsed {
                 sleep(refresh - elapsed);
             }
 
-            if panel_switch_time.elapsed() >= switch_time || switch_panel_signal.swap(false, Ordering::Relaxed) {
+            if panel_switch_time.elapsed() >= switch_time
+                || switch_panel_signal.swap(false, Ordering::Relaxed)
+            {
                 break;
             }
 
@@ -553,31 +643,27 @@ fn encode_preview_jpeg(image: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
 }
 
 fn update_panel(
-    screen: &mut AooScreen,
+    display: &mut DisplayConnection,
     renderer: &mut PanelRenderer,
     panel: &Panel,
     values: &HashMap<String, String>,
     latest_frame: &Arc<Mutex<Option<Vec<u8>>>>,
-) -> anyhow::Result<()> {
+) {
     debug!("Displaying panel '{}'...", panel.friendly_name());
 
     match renderer.render(panel, values) {
         Ok(image) => {
             match encode_preview_jpeg(&image) {
                 Ok(bytes) => {
-                    let mut frame_lock = latest_frame
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut frame_lock = latest_frame.lock().unwrap_or_else(|e| e.into_inner());
                     *frame_lock = Some(bytes);
                 }
                 Err(e) => warn!("Failed to encode WebUI preview JPEG: {e}"),
             }
-            screen.send_image(&image)?;
+            display.send_image(&image);
         }
         Err(e) => error!("Error rendering panel '{}': {e:?}", panel.friendly_name()),
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

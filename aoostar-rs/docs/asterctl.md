@@ -16,7 +16,8 @@ Usage: asterctl [OPTIONS]
 Options:
   -d, --device <DEVICE>
           Serial device, for example "/dev/cu.usbserial-AB0KOHLS".
-          Takes priority over --usb option
+          Takes priority over --usb option,
+          which is only used if the serial device cannot be opened
 
   -u, --usb <USB>
           USB serial UART "vid:pid" in hex notation (lsusb output). Default: 416:90A1

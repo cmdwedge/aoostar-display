@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2025 Markus Zehnder
+// SPDX-FileCopyrightText: Copyright (c) 2026 cmdwedge (Unraid, Docker and VM integration)
 
 #![forbid(non_ascii_idents)]
 #![deny(unsafe_code)]
@@ -24,6 +25,9 @@ use sysinfo::{Components, DiskKind, Disks, Networks, System};
 use tempfile::Builder;
 
 /// Proof of concept sensor value collection for the asterctl screen control tool.
+/// Interval for checking if settings.json was modified while waiting for the next update
+const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
@@ -85,26 +89,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(parent)?;
     }
     let mut sensors = HashMap::with_capacity(64);
-    let mut sysinfo_source = SysinfoSource::new(args.settings, args.network_interface, args.temp_unit);
+    let mut sysinfo_source =
+        SysinfoSource::new(args.settings, args.network_interface, args.temp_unit);
     sysinfo_source.cli_smartctl = use_smartctl;
 
-    let refresh = Duration::from_secs(args.refresh.unwrap_or_default() as u64);
+    // Without a refresh option the tool runs once and exits. Otherwise, the intervals from
+    // settings.json take precedence, so that they can be changed at runtime.
+    let cli_refresh = args.refresh.unwrap_or_default();
+    let cli_disk_refresh = args.disk_refresh.unwrap_or_default();
+    let mut refresh = sysinfo_source.sensor_refresh(cli_refresh);
+    let mut disk_refresh = sysinfo_source.disk_refresh(cli_disk_refresh);
 
-    let disk_refresh = Duration::from_secs(args.disk_refresh.unwrap_or_default() as u64);
     let mut disk_refresh_time = Instant::now();
     if !disk_refresh.is_zero() {
-        update_linux_storage_sensors(
-            &mut sensors,
-            sysinfo_source.effective_smartctl(),
-            sysinfo_source.temp_unit_is_f,
-        )?;
+        refresh_storage_sensors(&mut sensors, &sysinfo_source);
     }
 
     if !refresh.is_zero() {
         info!(
             "Starting aster-sysinfo with refresh={}ms (temp_unit={})",
             refresh.as_millis(),
-            if sysinfo_source.temp_unit_is_f { "F" } else { "C" }
+            if sysinfo_source.temp_unit_is_f {
+                "F"
+            } else {
+                "C"
+            }
         );
     }
 
@@ -112,21 +121,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let upd_start_time = Instant::now();
 
         let settings_changed = sysinfo_source.check_reload_settings();
+        if settings_changed {
+            refresh = sysinfo_source.sensor_refresh(cli_refresh);
+            disk_refresh = sysinfo_source.disk_refresh(cli_disk_refresh);
+        }
         sysinfo_source.refresh();
-        sysinfo_source.update_sensors(&mut sensors)?;
+        if let Err(e) = sysinfo_source.update_sensors(&mut sensors) {
+            if refresh.is_zero() {
+                return Err(e);
+            }
+            error!("Failed to update sensors: {e}");
+        }
 
-        if !disk_refresh.is_zero() && (settings_changed || disk_refresh_time.elapsed() > disk_refresh) {
+        if !disk_refresh.is_zero()
+            && (settings_changed || disk_refresh_time.elapsed() > disk_refresh)
+        {
             debug!("Refreshing individual disks");
-            update_linux_storage_sensors(
-                &mut sensors,
-                sysinfo_source.effective_smartctl(),
-                sysinfo_source.temp_unit_is_f,
-            )?;
+            refresh_storage_sensors(&mut sensors, &sysinfo_source);
             disk_refresh_time = Instant::now();
         }
 
         if let Some(out_file) = &args.out {
-            write_sensor_file(out_file, args.temp_dir.as_deref(), &sensors)?;
+            // a failed write must not stop the collector: the display would show frozen values
+            if let Err(e) = write_sensor_file(out_file, args.temp_dir.as_deref(), &sensors) {
+                if refresh.is_zero() {
+                    return Err(e);
+                }
+                error!("Failed to write sensor file {}: {e}", out_file.display());
+            }
         }
 
         if args.console {
@@ -141,13 +163,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        let elapsed = upd_start_time.elapsed();
-        if refresh > elapsed {
-            sleep(refresh - elapsed);
-        }
+        sysinfo_source.wait_for_update(refresh.saturating_sub(upd_start_time.elapsed()));
     }
 
     Ok(())
+}
+
+fn refresh_storage_sensors(sensors: &mut HashMap<String, String>, source: &SysinfoSource) {
+    if let Err(e) =
+        update_linux_storage_sensors(sensors, source.effective_smartctl(), source.temp_unit_is_f)
+    {
+        warn!("Failed to update storage sensors: {e}");
+    }
 }
 
 fn write_sensor_file(
@@ -235,12 +262,12 @@ pub fn get_host_unraid_ip() -> Option<String> {
     if let Ok(content) = fs::read_to_string(var_ini) {
         for line in content.lines() {
             let line = line.trim();
-            if line.starts_with("IPADDR=") || line.starts_with("IPADDR:0=") {
-                if let Some((_, val)) = line.split_once('=') {
-                    let ip = val.trim().trim_matches('"').trim();
-                    if !ip.is_empty() && ip != "0.0.0.0" {
-                        return Some(ip.to_string());
-                    }
+            if (line.starts_with("IPADDR=") || line.starts_with("IPADDR:0="))
+                && let Some((_, val)) = line.split_once('=')
+            {
+                let ip = val.trim().trim_matches('"').trim();
+                if !ip.is_empty() && ip != "0.0.0.0" {
+                    return Some(ip.to_string());
                 }
             }
         }
@@ -261,42 +288,26 @@ pub fn read_setting_from_file(path: &Path, key: &str) -> Option<String> {
         .map(|m| m.as_str().trim().to_string())
 }
 
+/// Read a refresh interval in seconds from settings.json. Zero is treated as not set.
+fn read_interval(path: &Path, key: &str) -> Option<u16> {
+    read_setting_from_file(path, key)
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|v| *v > 0)
+}
+
+fn effective_interval(cli_value: u16, setting: Option<u16>) -> Duration {
+    if cli_value == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs(setting.unwrap_or(cli_value) as u64)
+}
+
 pub fn format_temperature(celsius: f32, is_fahrenheit: bool) -> String {
     if is_fahrenheit {
         format!("{:.0}", (celsius * 1.8 + 32.0).round())
     } else {
         format!("{:.0}", celsius.round())
     }
-}
-
-pub fn is_temp_unit_fahrenheit() -> bool {
-    if let Ok(unit) = std::env::var("TEMP_UNIT") {
-        if unit.to_uppercase().starts_with('F') {
-            return true;
-        }
-    }
-    if let Some(val) = read_setting_from_file(Path::new("/config/settings.json"), "tempUnit") {
-        if val.to_uppercase().starts_with('F') {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn get_configured_network_interface() -> Option<String> {
-    if let Ok(iface) = std::env::var("NETWORK_INTERFACE") {
-        let trimmed = iface.trim();
-        if !trimmed.is_empty() && trimmed != "auto" {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Some(val) = read_setting_from_file(Path::new("/config/settings.json"), "interface") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() && trimmed != "auto" {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
 }
 
 pub struct SysinfoSource {
@@ -313,6 +324,8 @@ pub struct SysinfoSource {
     pub configured_interface: Option<String>,
     pub cli_smartctl: bool,
     pub settings_smartctl: Option<bool>,
+    settings_sensor_refresh: Option<u16>,
+    settings_disk_refresh: Option<u16>,
     last_reported_iface: Option<String>,
     pinned_containers: Vec<String>,
     pinned_vms: Vec<String>,
@@ -335,7 +348,8 @@ impl SysinfoSource {
         forced_network_iface: Option<String>,
         temp_unit: Option<String>,
     ) -> Self {
-        let effective_settings = settings_path.unwrap_or_else(|| PathBuf::from("/config/settings.json"));
+        let effective_settings =
+            settings_path.unwrap_or_else(|| PathBuf::from("/config/settings.json"));
         let last_settings_mtime = fs::metadata(&effective_settings)
             .and_then(|m| m.modified())
             .ok();
@@ -371,6 +385,8 @@ impl SysinfoSource {
 
         let settings_smartctl = read_setting_from_file(&effective_settings, "enableSmart")
             .and_then(|v| v.parse::<bool>().ok());
+        let settings_sensor_refresh = read_interval(&effective_settings, "sensorRefreshSeconds");
+        let settings_disk_refresh = read_interval(&effective_settings, "diskRefreshSeconds");
         let (pinned_containers, pinned_vms) = read_pinned_lists(&effective_settings);
         let env_path = |key: &str, default: &str| {
             std::env::var(key)
@@ -394,6 +410,8 @@ impl SysinfoSource {
             configured_interface,
             cli_smartctl: false,
             settings_smartctl,
+            settings_sensor_refresh,
+            settings_disk_refresh,
             last_reported_iface: None,
             pinned_containers,
             pinned_vms,
@@ -405,19 +423,53 @@ impl SysinfoSource {
         }
     }
 
+    /// `sensors.enableSmart` from settings.json, falling back to the command line option.
     pub fn effective_smartctl(&self) -> bool {
-        self.cli_smartctl || self.settings_smartctl.unwrap_or(false)
+        self.settings_smartctl.unwrap_or(self.cli_smartctl)
     }
 
-    /// Checks if `settings.json` changed on disk and live-reloads `tempUnit`, `interface`, and `enableSmart`.
+    /// Sensor refresh interval: settings.json value if available, else the command line value.
+    /// Zero (= run once) if not enabled on the command line.
+    pub fn sensor_refresh(&self, cli_value: u16) -> Duration {
+        effective_interval(cli_value, self.settings_sensor_refresh)
+    }
+
+    /// Disk refresh interval, same logic as [Self::sensor_refresh].
+    pub fn disk_refresh(&self, cli_value: u16) -> Duration {
+        effective_interval(cli_value, self.settings_disk_refresh)
+    }
+
+    /// Wait until the next update is due. Returns early if `settings.json` was modified, otherwise a
+    /// change would only be applied after the current interval of up to 5 minutes.
+    pub fn wait_for_update(&self, duration: Duration) {
+        let start = Instant::now();
+        loop {
+            let remaining = duration.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            sleep(remaining.min(SETTINGS_CHECK_INTERVAL));
+            if self.modified_settings_mtime().is_some() {
+                return;
+            }
+        }
+    }
+
+    /// Modification time of `settings.json` if it's not the version which was last loaded.
+    fn modified_settings_mtime(&self) -> Option<SystemTime> {
+        fs::metadata(&self.settings_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .filter(|mtime| Some(*mtime) != self.last_settings_mtime)
+    }
+
+    /// Checks if `settings.json` changed on disk and live-reloads `tempUnit`, `interface`, `enableSmart`,
+    /// and the refresh intervals.
     /// Returns `true` if any setting changed.
     pub fn check_reload_settings(&mut self) -> bool {
-        let Ok(mtime) = fs::metadata(&self.settings_path).and_then(|m| m.modified()) else {
+        let Some(mtime) = self.modified_settings_mtime() else {
             return false;
         };
-        if Some(mtime) == self.last_settings_mtime {
-            return false;
-        }
         self.last_settings_mtime = Some(mtime);
 
         let mut changed = false;
@@ -464,12 +516,25 @@ impl SysinfoSource {
 
         if let Some(s) = read_setting_from_file(&self.settings_path, "enableSmart")
             .and_then(|v| v.parse::<bool>().ok())
+            && Some(s) != self.settings_smartctl
         {
-            if Some(s) != self.settings_smartctl {
-                info!("Reloaded sensors.enableSmart from {:?}: {s}", self.settings_path);
-                self.settings_smartctl = Some(s);
-                changed = true;
-            }
+            info!(
+                "Reloaded sensors.enableSmart from {:?}: {s}",
+                self.settings_path
+            );
+            self.settings_smartctl = Some(s);
+            changed = true;
+        }
+
+        let sensor_refresh = read_interval(&self.settings_path, "sensorRefreshSeconds");
+        let disk_refresh = read_interval(&self.settings_path, "diskRefreshSeconds");
+        if sensor_refresh != self.settings_sensor_refresh
+            || disk_refresh != self.settings_disk_refresh
+        {
+            info!("Reloaded refresh intervals: sensors={sensor_refresh:?}, disks={disk_refresh:?}");
+            self.settings_sensor_refresh = sensor_refresh;
+            self.settings_disk_refresh = disk_refresh;
+            changed = true;
         }
 
         changed
@@ -534,11 +599,7 @@ impl SysinfoSource {
         } else {
             0.0
         };
-        add_sensor(
-            sensors,
-            "mem_usage_percent",
-            format!("{:.1}", mem_pct),
-        );
+        add_sensor(sensors, "mem_usage_percent", format!("{:.1}", mem_pct));
 
         add_sensor(sensors, "swap_free_bytes", self.sys.free_swap());
         add_sensor(sensors, "swap_free", format_bytes(self.sys.free_swap()));
@@ -552,11 +613,7 @@ impl SysinfoSource {
         } else {
             0.0
         };
-        add_sensor(
-            sensors,
-            "swap_usage_percent",
-            format!("{:.1}", swap_pct),
-        );
+        add_sensor(sensors, "swap_usage_percent", format!("{:.1}", swap_pct));
 
         // System information:
         let up_secs = System::uptime();
@@ -610,6 +667,7 @@ impl SysinfoSource {
         add_sensor(sensors, "total_processes", self.sys.processes().len());
 
         // disks' information:
+        let unraid = Path::new(UNRAID_DISKS_INI).exists();
         let mut ssd_idx = 0;
         let mut hdd_idx = 0;
         for disk in &self.disks {
@@ -628,31 +686,21 @@ impl SysinfoSource {
             let total_space = disk.total_space();
             let avail_space = disk.available_space();
             let used = total_space.saturating_sub(avail_space);
-            let usage_int = if total_space > 0 {
-                used * 100 / total_space
-            } else {
-                0
-            };
+            let usage_int = (used * 100).checked_div(total_space).unwrap_or(0);
             let usage_f64 = if total_space > 0 {
                 (used as f64 * 100.0) / total_space as f64
             } else {
                 0.0
             };
 
-            // special label for AOOSTAR-X system panel
-            add_sensor(
-                sensors,
-                format!("{label}_usage_percent"),
-                usage_int,
-            );
+            // special label for AOOSTAR-X system panel. On Unraid, the slots are filled from disks.ini.
+            if !unraid {
+                add_sensor(sensors, format!("{label}_usage_percent"), usage_int);
+            }
 
             // using similar labels as AOOSTAR-X, but combining `{label2}_{label}`
             let device = disk.name().to_string_lossy().replace(' ', "_");
-            add_sensor(
-                sensors,
-                format!("disk_{device}_total_bytes"),
-                total_space,
-            );
+            add_sensor(sensors, format!("disk_{device}_total_bytes"), total_space);
             add_sensor(
                 sensors,
                 format!("disk_{device}_total"),
@@ -660,11 +708,7 @@ impl SysinfoSource {
             );
             add_sensor(sensors, format!("disk_{device}_used_bytes"), used);
             add_sensor(sensors, format!("disk_{device}_used"), format_bytes(used));
-            add_sensor(
-                sensors,
-                format!("disk_{device}_free_bytes"),
-                avail_space,
-            );
+            add_sensor(sensors, format!("disk_{device}_free_bytes"), avail_space);
             add_sensor(
                 sensors,
                 format!("disk_{device}_free"),
@@ -677,16 +721,25 @@ impl SysinfoSource {
             );
         }
 
+        // The sensors are kept between updates. The fallback values below are only used if there's no
+        // component: remove the previous values, otherwise a fallback value would never be updated.
+        for label in [
+            "motherboard_temperature",
+            "temperature_motherboard",
+            "temperature_memory",
+        ] {
+            sensors.remove(label);
+        }
+
         // Components temperature:
         let mut nvme_component_idx = 0;
         for component in &self.components {
             if let Some(temperature) = component.temperature() {
-                let label;
                 let c_label = component.label();
-                if c_label.contains("spd5118") {
-                    label = "temperature_memory".to_string();
+                let label = if c_label.contains("spd5118") {
+                    "temperature_memory".to_string()
                 } else if c_label.contains("amdgpu") {
-                    label = "temperature_gpu".to_string();
+                    "temperature_gpu".to_string()
                 } else if c_label.contains("Tctl")
                     || c_label.contains("Tdie")
                     || c_label.contains("Package id 0")
@@ -694,21 +747,24 @@ impl SysinfoSource {
                     || c_label.contains("cpu")
                     || c_label.contains("CPU")
                 {
-                    label = "temperature_cpu".to_string();
-                } else if c_label.contains("Composite") && !c_label.contains("nvme") {
-                    label = "temperature_motherboard".to_string();
-                } else if c_label.contains("Motherboard")
+                    "temperature_cpu".to_string()
+                } else if (c_label.contains("Composite") && !c_label.contains("nvme"))
+                    || c_label.contains("Motherboard")
                     || c_label.contains("System")
                     || c_label.contains("temp1")
                 {
-                    label = "temperature_motherboard".to_string();
+                    "temperature_motherboard".to_string()
                 } else {
-                    label = format!("temperature_{}", c_label.replace(' ', "_"));
-                }
+                    format!("temperature_{}", c_label.replace(' ', "_"))
+                };
 
                 let unit_str = if self.temp_unit_is_f { "°F" } else { "°C" };
                 add_sensor(sensors, format!("{label}#unit"), unit_str);
-                add_sensor(sensors, label.clone(), format_temperature(temperature, self.temp_unit_is_f));
+                add_sensor(
+                    sensors,
+                    label.clone(),
+                    format_temperature(temperature, self.temp_unit_is_f),
+                );
 
                 let disp_temp = format_temperature(temperature, self.temp_unit_is_f);
                 // Direct convenience aliases matching Aoostar standard names
@@ -722,16 +778,33 @@ impl SysinfoSource {
                     add_sensor(sensors, "motherboard_temperature", &disp_temp);
                 }
 
-                // If this is an NVMe temperature component, take only the primary Composite sensor per physical drive
-                if c_label.contains("Composite") && c_label.to_lowercase().contains("nvme") {
-                    add_sensor(sensors, format!("storage_ssd[{nvme_component_idx}]_temperature"), &disp_temp);
-                    add_sensor(sensors, format!("storage_ssd[{nvme_component_idx}]['temperature']"), &disp_temp);
+                // If this is an NVMe temperature component, take only the primary Composite sensor per physical drive.
+                // The component order doesn't match the Unraid pool order: on Unraid, the slots are only
+                // filled in `update_unraid_storage_sensors`, which knows the device of each slot.
+                if !unraid
+                    && c_label.contains("Composite")
+                    && c_label.to_lowercase().contains("nvme")
+                {
+                    add_sensor(
+                        sensors,
+                        format!("storage_ssd[{nvme_component_idx}]_temperature"),
+                        &disp_temp,
+                    );
+                    add_sensor(
+                        sensors,
+                        format!("storage_ssd[{nvme_component_idx}]['temperature']"),
+                        &disp_temp,
+                    );
                     nvme_component_idx += 1;
                 }
             }
         }
 
-        add_sensor(sensors, "temperature_unit", if self.temp_unit_is_f { "℉" } else { "℃" });
+        add_sensor(
+            sensors,
+            "temperature_unit",
+            if self.temp_unit_is_f { "℉" } else { "℃" },
+        );
 
         // Fallback for motherboard temperature if not discovered above
         if !sensors.contains_key("motherboard_temperature") {
@@ -777,7 +850,9 @@ impl SysinfoSource {
         let mut best_interface: Option<(String, u64, Option<String>, u64)> = None;
 
         if !host_devs.is_empty() {
-            debug!("Reading physical host network statistics from /host/proc/net/dev (bridge network mode)");
+            debug!(
+                "Reading physical host network statistics from /host/proc/net/dev (bridge network mode)"
+            );
             for net_dev in host_devs {
                 let if_name = net_dev.name.to_lowercase();
                 if if_name == "lo"
@@ -790,28 +865,37 @@ impl SysinfoSource {
                     continue;
                 }
 
-                let is_supported = ["eth", "en", "em", "br", "bond", "wlan", "wlp", "wlo", "vlan"]
-                    .iter()
-                    .any(|prefix| if_name.starts_with(prefix));
+                let is_supported = [
+                    "eth", "en", "em", "br", "bond", "wlan", "wlp", "wlo", "vlan",
+                ]
+                .iter()
+                .any(|prefix| if_name.starts_with(prefix));
 
                 if !is_supported {
                     continue;
                 }
 
                 let now = Instant::now();
-                let (rx_speed, tx_speed) = if let Some(&(prev_rx, prev_tx, prev_time)) = self.prev_host_traffic.get(&net_dev.name) {
+                let (rx_speed, tx_speed) = if let Some(&(prev_rx, prev_tx, prev_time)) =
+                    self.prev_host_traffic.get(&net_dev.name)
+                {
                     let interval_ms = prev_time.elapsed().as_millis() as u64;
-                    if interval_ms > 0 {
-                        let rx = if net_dev.rx_bytes >= prev_rx { (net_dev.rx_bytes - prev_rx) * 1000 / interval_ms } else { 0 };
-                        let tx = if net_dev.tx_bytes >= prev_tx { (net_dev.tx_bytes - prev_tx) * 1000 / interval_ms } else { 0 };
-                        (rx, tx)
-                    } else {
-                        (0, 0)
-                    }
+                    let speed = |bytes: u64, prev: u64| {
+                        (bytes.saturating_sub(prev) * 1000)
+                            .checked_div(interval_ms)
+                            .unwrap_or(0)
+                    };
+                    (
+                        speed(net_dev.rx_bytes, prev_rx),
+                        speed(net_dev.tx_bytes, prev_tx),
+                    )
                 } else {
                     (0, 0)
                 };
-                self.prev_host_traffic.insert(net_dev.name.clone(), (net_dev.rx_bytes, net_dev.tx_bytes, now));
+                self.prev_host_traffic.insert(
+                    net_dev.name.clone(),
+                    (net_dev.rx_bytes, net_dev.tx_bytes, now),
+                );
 
                 add_sensor(
                     sensors,
@@ -847,7 +931,11 @@ impl SysinfoSource {
                 let total_traffic = net_dev.rx_bytes + net_dev.tx_bytes;
                 let current_bps = rx_speed + tx_speed;
 
-                let active_bonus: u64 = if current_bps > 0 { 2_000_000_000_000 } else { 0 };
+                let active_bonus: u64 = if current_bps > 0 {
+                    2_000_000_000_000
+                } else {
+                    0
+                };
                 let score: u64 = if let Some(ref forced) = configured_iface {
                     if net_dev.name == *forced || if_name == forced.to_lowercase() {
                         90_000_000_000_000
@@ -866,10 +954,20 @@ impl SysinfoSource {
 
                 match &best_interface {
                     None => {
-                        best_interface = Some((net_dev.name.clone(), score, host_lan_ip.clone(), current_bps));
+                        best_interface = Some((
+                            net_dev.name.clone(),
+                            score,
+                            host_lan_ip.clone(),
+                            current_bps,
+                        ));
                     }
                     Some((_, best_score, _, _)) if score > *best_score => {
-                        best_interface = Some((net_dev.name.clone(), score, host_lan_ip.clone(), current_bps));
+                        best_interface = Some((
+                            net_dev.name.clone(),
+                            score,
+                            host_lan_ip.clone(),
+                            current_bps,
+                        ));
                     }
                     _ => {}
                 }
@@ -888,9 +986,11 @@ impl SysinfoSource {
                     continue;
                 }
 
-                let is_supported = ["eth", "en", "em", "br", "bond", "wlan", "wlp", "wlo", "vlan"]
-                    .iter()
-                    .any(|prefix| if_name.starts_with(prefix));
+                let is_supported = [
+                    "eth", "en", "em", "br", "bond", "wlan", "wlp", "wlo", "vlan",
+                ]
+                .iter()
+                .any(|prefix| if_name.starts_with(prefix));
 
                 if !is_supported {
                     continue;
@@ -919,9 +1019,10 @@ impl SysinfoSource {
 
                 if let Some(refresh) = self.refresh_duration {
                     let interval = refresh.as_millis() as u64;
-                    if interval > 0 {
-                        let rx = 1000 * data.received() / interval;
-                        let tx = 1000 * data.transmitted() / interval;
+                    if let (Some(rx), Some(tx)) = (
+                        (1000 * data.received()).checked_div(interval),
+                        (1000 * data.transmitted()).checked_div(interval),
+                    ) {
                         current_bps = rx + tx;
                         add_sensor(
                             sensors,
@@ -958,7 +1059,11 @@ impl SysinfoSource {
                 );
 
                 let has_ip = first_ip.is_some();
-                let active_bonus: u64 = if current_bps > 0 { 2_000_000_000_000 } else { 0 };
+                let active_bonus: u64 = if current_bps > 0 {
+                    2_000_000_000_000
+                } else {
+                    0
+                };
 
                 let score: u64 = if let Some(ref forced) = configured_iface {
                     if interface_name == forced || if_name == forced.to_lowercase() {
@@ -981,10 +1086,12 @@ impl SysinfoSource {
 
                 match &best_interface {
                     None => {
-                        best_interface = Some((interface_name.clone(), score, first_ip, current_bps));
+                        best_interface =
+                            Some((interface_name.clone(), score, first_ip, current_bps));
                     }
                     Some((_, best_score, _, _)) if score > *best_score => {
-                        best_interface = Some((interface_name.clone(), score, first_ip, current_bps));
+                        best_interface =
+                            Some((interface_name.clone(), score, first_ip, current_bps));
                     }
                     _ => {}
                 }
@@ -1010,15 +1117,26 @@ impl SysinfoSource {
                 add_sensor(sensors, "net_ip_address", ip.clone());
                 add_sensor(sensors, "net_default_ip_address", ip);
             }
-            if let Some(down_speed) = sensors.get(&format!("network_{best_if_name}_download_speed")).cloned() {
+            if let Some(down_speed) = sensors
+                .get(&format!("network_{best_if_name}_download_speed"))
+                .cloned()
+            {
                 add_sensor(sensors, "net_download_speed", down_speed.clone());
                 add_sensor(sensors, "net_default_download_speed", down_speed);
             }
-            if let Some(up_speed) = sensors.get(&format!("network_{best_if_name}_upload_speed")).cloned() {
+            if let Some(up_speed) = sensors
+                .get(&format!("network_{best_if_name}_upload_speed"))
+                .cloned()
+            {
                 add_sensor(sensors, "net_upload_speed", up_speed.clone());
                 add_sensor(sensors, "net_default_upload_speed", up_speed);
             }
             add_sensor(sensors, "net_default_bytes_per_sec", current_bps);
+        }
+
+        // On Unraid, it's set together with the other values of disks.ini
+        if !Path::new(UNRAID_DISKS_INI).exists() {
+            add_max_slot_temperature(sensors);
         }
 
         self.update_docker_sensors(sensors);
@@ -1044,7 +1162,10 @@ impl SysinfoSource {
 
                 let msg = "ok".to_string();
                 if self.docker_status_msg.as_ref() != Some(&msg) {
-                    info!("Docker monitor: connected to {:?} ({running}/{total} containers running)", self.docker_socket);
+                    info!(
+                        "Docker monitor: connected to {:?} ({running}/{total} containers running)",
+                        self.docker_socket
+                    );
                     self.docker_status_msg = Some(msg);
                 }
 
@@ -1062,8 +1183,16 @@ impl SysinfoSource {
                         n => format!("{n} Issues!"),
                     },
                 );
-                add_sensor(sensors, "docker_running_summary", format!("Running: {running}"));
-                add_sensor(sensors, "docker_stopped_summary", format!("Stopped: {stopped}"));
+                add_sensor(
+                    sensors,
+                    "docker_running_summary",
+                    format!("Running: {running}"),
+                );
+                add_sensor(
+                    sensors,
+                    "docker_stopped_summary",
+                    format!("Stopped: {stopped}"),
+                );
 
                 let mut names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
                 names.sort_by_key(|n| n.to_lowercase());
@@ -1106,7 +1235,10 @@ impl SysinfoSource {
 
                 let msg = "ok".to_string();
                 if self.vm_status_msg.as_ref() != Some(&msg) {
-                    info!("VM monitor: reading {:?} ({running}/{total} VMs running)", self.libvirt_config_dir);
+                    info!(
+                        "VM monitor: reading {:?} ({running}/{total} VMs running)",
+                        self.libvirt_config_dir
+                    );
                     self.vm_status_msg = Some(msg);
                 }
 
@@ -1141,7 +1273,10 @@ impl SysinfoSource {
                 write_items(sensors, "vm_item", &items);
             }
             None => {
-                let msg = format!("libvirt config {:?} not mounted or VM service stopped", self.libvirt_config_dir);
+                let msg = format!(
+                    "libvirt config {:?} not mounted or VM service stopped",
+                    self.libvirt_config_dir
+                );
                 if self.vm_status_msg.as_ref() != Some(&msg) {
                     info!("VM monitor unavailable: {msg}");
                     self.vm_status_msg = Some(msg);
@@ -1245,13 +1380,14 @@ pub fn parse_docker_duration(status: &str) -> Option<String> {
                     }
                 }
             }
-        } else if tok.chars().all(|c| c.is_ascii_digit()) && !tok.is_empty() {
-            if let Some(next) = tokens.get(i + 1) {
-                let next_clean = next.trim_matches(|c: char| !c.is_ascii_alphabetic());
-                for (word, abbr) in units {
-                    if next_clean == word || next_clean == format!("{word}s") {
-                        return Some(format!("{tok}{abbr}"));
-                    }
+        } else if tok.chars().all(|c| c.is_ascii_digit())
+            && !tok.is_empty()
+            && let Some(next) = tokens.get(i + 1)
+        {
+            let next_clean = next.trim_matches(|c: char| !c.is_ascii_alphabetic());
+            for (word, abbr) in units {
+                if next_clean == word || next_clean == format!("{word}s") {
+                    return Some(format!("{tok}{abbr}"));
                 }
             }
         }
@@ -1337,7 +1473,8 @@ impl ContainerInfo {
 }
 
 pub fn parse_docker_containers(json: &str) -> Vec<ContainerInfo> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json) else {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json)
+    else {
         return Vec::new();
     };
     items
@@ -1360,7 +1497,11 @@ pub fn parse_docker_containers(json: &str) -> Vec<ContainerInfo> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            Some(ContainerInfo { name, state, status })
+            Some(ContainerInfo {
+                name,
+                state,
+                status,
+            })
         })
         .collect()
 }
@@ -1376,7 +1517,11 @@ pub fn build_docker_slots(containers: &[ContainerInfo], pinned: &[String]) -> Ve
         .filter(|c| c.is_problem() && !is_pinned(&c.name))
         .collect();
     problems.sort_by_key(|c| c.name.to_lowercase());
-    slots.extend(problems.iter().map(|c| format_slot(&c.name, c.short_state())));
+    slots.extend(
+        problems
+            .iter()
+            .map(|c| format_slot(&c.name, c.short_state())),
+    );
 
     if pinned.is_empty() {
         let mut running: Vec<&ContainerInfo> = containers
@@ -1384,7 +1529,11 @@ pub fn build_docker_slots(containers: &[ContainerInfo], pinned: &[String]) -> Ve
             .filter(|c| c.is_running() && !c.is_problem())
             .collect();
         running.sort_by_key(|c| c.name.to_lowercase());
-        slots.extend(running.iter().map(|c| format_slot(&c.name, c.short_state())));
+        slots.extend(
+            running
+                .iter()
+                .map(|c| format_slot(&c.name, c.short_state())),
+        );
     } else {
         for p in pinned {
             match containers.iter().find(|c| c.name.eq_ignore_ascii_case(p)) {
@@ -1399,7 +1548,10 @@ pub fn build_docker_slots(containers: &[ContainerInfo], pinned: &[String]) -> Ve
 }
 
 /// Rich `(name, detail)` pairs for the auto-switching 4-card (2-line) Docker panel layout.
-pub fn build_docker_items(containers: &[ContainerInfo], pinned: &[String]) -> Vec<(String, String)> {
+pub fn build_docker_items(
+    containers: &[ContainerInfo],
+    pinned: &[String],
+) -> Vec<(String, String)> {
     let is_pinned = |name: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(name));
     let mut items: Vec<(String, String)> = Vec::new();
 
@@ -1448,7 +1600,10 @@ fn docker_api_get(socket: &Path, path: &str) -> Result<String, Box<dyn std::erro
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    write!(stream, "GET {path} HTTP/1.0\r\nHost: docker\r\nAccept: application/json\r\n\r\n")?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.0\r\nHost: docker\r\nAccept: application/json\r\n\r\n"
+    )?;
 
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf)?;
@@ -1506,6 +1661,15 @@ fn to_kib(value: u64, unit: &str) -> u64 {
     }
 }
 
+/// Decode the predefined XML entities. `&amp;` must be last to not decode twice.
+fn decode_xml_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 pub fn format_vm_memory(mem_kib: u64) -> String {
     let gib = mem_kib as f64 / 1_048_576.0;
     if gib >= 1.0 || mem_kib == 0 {
@@ -1537,7 +1701,7 @@ pub fn collect_vms(config_dir: &Path, run_dir: &Path) -> Option<Vec<VmInfo>> {
         let name = name_re
             .captures(&xml)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_string())
+            .map(|m| decode_xml_entities(m.as_str()))
             .or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_default();
         if name.is_empty() {
@@ -1599,7 +1763,12 @@ pub fn build_vm_slots(vms: &[VmInfo], pinned: &[String]) -> Vec<String> {
 pub fn build_vm_items(vms: &[VmInfo], pinned: &[String]) -> Vec<(String, String)> {
     let detail = |v: &VmInfo| {
         if v.vcpus > 0 || v.mem_kib > 0 {
-            format!("{} \u{2022} {}C / {}", v.short_state(), v.vcpus, format_vm_memory(v.mem_kib))
+            format!(
+                "{} \u{2022} {}C / {}",
+                v.short_state(),
+                v.vcpus,
+                format_vm_memory(v.mem_kib)
+            )
         } else {
             v.short_state().to_string()
         }
@@ -1631,16 +1800,18 @@ fn add_sensor(
     label: impl Into<String>,
     value: impl Display,
 ) {
-    sensors.insert(label.into(), value.to_string());
+    // The sensor file is line based: a line break in a value would inject another sensor
+    let value = value.to_string().replace(['\r', '\n'], " ");
+    sensors.insert(label.into(), value);
 }
 
 fn get_gpu_busy_percent() -> Option<u32> {
     for card in 0..4 {
         let path = format!("/sys/class/drm/card{card}/device/gpu_busy_percent");
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(val) = content.trim().parse::<u32>() {
-                return Some(val);
-            }
+        if let Ok(content) = fs::read_to_string(&path)
+            && let Ok(val) = content.trim().parse::<u32>()
+        {
+            return Some(val);
         }
     }
     None
@@ -1652,14 +1823,21 @@ fn get_fallback_motherboard_temp() -> Option<f32> {
         let temp_path = format!("/sys/class/thermal/thermal_zone{zone}/temp");
         if let Ok(type_str) = fs::read_to_string(&type_path) {
             let t = type_str.to_lowercase();
-            if t.contains("acpi") || t.contains("soc") || t.contains("board") || t.contains("x86_pkg") || t.contains("pch") {
-                if let Ok(temp_str) = fs::read_to_string(&temp_path) {
-                    if let Ok(raw_temp) = temp_str.trim().parse::<f32>() {
-                        let temp = if raw_temp > 1000.0 { raw_temp / 1000.0 } else { raw_temp };
-                        if temp > 15.0 && temp < 105.0 {
-                            return Some(temp);
-                        }
-                    }
+            if (t.contains("acpi")
+                || t.contains("soc")
+                || t.contains("board")
+                || t.contains("x86_pkg")
+                || t.contains("pch"))
+                && let Ok(temp_str) = fs::read_to_string(&temp_path)
+                && let Ok(raw_temp) = temp_str.trim().parse::<f32>()
+            {
+                let temp = if raw_temp > 1000.0 {
+                    raw_temp / 1000.0
+                } else {
+                    raw_temp
+                };
+                if temp > 15.0 && temp < 105.0 {
+                    return Some(temp);
                 }
             }
         }
@@ -1667,12 +1845,16 @@ fn get_fallback_motherboard_temp() -> Option<f32> {
     // General thermal zone fallback if no specific board zone matched
     for zone in 0..10 {
         let temp_path = format!("/sys/class/thermal/thermal_zone{zone}/temp");
-        if let Ok(temp_str) = fs::read_to_string(&temp_path) {
-            if let Ok(raw_temp) = temp_str.trim().parse::<f32>() {
-                let temp = if raw_temp > 1000.0 { raw_temp / 1000.0 } else { raw_temp };
-                if temp > 15.0 && temp < 105.0 {
-                    return Some(temp);
-                }
+        if let Ok(temp_str) = fs::read_to_string(&temp_path)
+            && let Ok(raw_temp) = temp_str.trim().parse::<f32>()
+        {
+            let temp = if raw_temp > 1000.0 {
+                raw_temp / 1000.0
+            } else {
+                raw_temp
+            };
+            if temp > 15.0 && temp < 105.0 {
+                return Some(temp);
             }
         }
     }
@@ -1711,6 +1893,11 @@ pub fn format_disk_summary(used_bytes: u64, size_bytes: u64) -> String {
 
 /// Format parity disk size compactly so it fits inside the HDD1 pill (e.g. "P:15T" or "P:500G").
 pub fn format_parity_summary(size_bytes: u64) -> String {
+    format!("P:{}", format_disk_size(size_bytes))
+}
+
+/// Format a disk size without usage, e.g. "15T" or "500G".
+fn format_disk_size(size_bytes: u64) -> String {
     const TB: f64 = 1_099_511_627_776.0;
     const GB: f64 = 1_073_741_824.0;
 
@@ -1718,236 +1905,389 @@ pub fn format_parity_summary(size_bytes: u64) -> String {
     let total_gb = size_bytes as f64 / GB;
 
     if total_tb >= 1.0 {
-        format!("P:{:.0}T", total_tb.round())
+        format!("{:.0}T", total_tb.round())
     } else if total_gb >= 1.0 {
-        format!("P:{:.0}G", total_gb.round())
+        format!("{:.0}G", total_gb.round())
     } else {
-        format!("P:{:.0}M", size_bytes as f64 / 1_048_576.0)
+        format!("{:.0}M", size_bytes as f64 / 1_048_576.0)
     }
 }
 
+const UNRAID_DISKS_INI: &str = "/var/local/emhttp/disks.ini";
+/// Number of HDD slots on the display panels
+const HDD_SLOTS: usize = 6;
+/// Number of SSD slots on the display panels
+const SSD_SLOTS: usize = 5;
+/// Temperature of the hottest disk, including disks without a slot
+const MAX_TEMPERATURE_LABEL: &str = "storage_max_temperature";
+
+type DiskProps = HashMap<String, String>;
+
+/// Parse Unraid's `disks.ini`: one `["name"]` section with `key="value"` entries per disk slot.
+fn parse_disks_ini(content: &str) -> HashMap<String, DiskProps> {
+    let mut disks: HashMap<String, DiskProps> = HashMap::new();
+    let mut section = String::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.replace('"', "");
+            disks.entry(section.clone()).or_default();
+        } else if let Some((key, val)) = line.split_once('=')
+            && let Some(props) = disks.get_mut(&section)
+        {
+            props.insert(
+                key.trim().to_string(),
+                val.trim().trim_matches('"').to_string(),
+            );
+        }
+    }
+
+    disks
+}
+
+fn prop<'a>(props: &'a DiskProps, key: &str) -> &'a str {
+    props.get(key).map(String::as_str).unwrap_or_default()
+}
+
+fn prop_u64(props: &DiskProps, key: &str) -> Option<u64> {
+    prop(props, key).parse().ok()
+}
+
+/// Unraid also lists empty slots. A missing disk of a configured slot is still reported.
+fn is_assigned(props: &DiskProps) -> bool {
+    !prop(props, "device").is_empty() || prop(props, "status") == "DISK_NP_MISSING"
+}
+
+/// Sort key for array disks: parity disks first, then data disks in numerical order.
+/// Returns `None` if it's not an array disk.
+fn array_disk_order(name: &str) -> Option<(u8, u32)> {
+    let number = |s: &str| s.parse::<u32>().ok();
+    if name == "parity" {
+        Some((0, 1))
+    } else if let Some(nr) = name.strip_prefix("parity") {
+        Some((0, number(nr)?))
+    } else {
+        Some((1, number(name.strip_prefix("disk")?)?))
+    }
+}
+
+/// Split the name of a pool disk into the pool name and the number of the disk.
+///
+/// The first disk has the name of the pool, all others have a number suffix: `cache`, `cache2`, ...
+fn split_pool_disk_name(name: &str) -> (&str, u32) {
+    let pool = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    match name[pool.len()..].parse() {
+        Ok(number) if !pool.is_empty() => (pool, number),
+        _ => (name, 0),
+    }
+}
+
+/// Older Unraid versions without the `spundown` field only report a `*` temperature.
+fn is_spun_down(props: &DiskProps) -> bool {
+    match prop(props, "spundown") {
+        "" => matches!(prop(props, "temp"), "*" | ""),
+        spundown => spundown == "1",
+    }
+}
+
+/// Live composite temperature of an NVMe device.
+///
+/// Unraid only polls the temperatures in disks.ini every 30 minutes by default.
+fn read_nvme_temperature(sysfs: &Path, device: &str) -> Option<f32> {
+    // nvme0n1 -> nvme0
+    let controller = device
+        .strip_prefix("nvme")
+        .and_then(|d| d.split_once('n'))
+        .map(|(nr, _)| format!("nvme{nr}"))?;
+    let base = sysfs.join("class/nvme").join(controller);
+    // location depends on the kernel version
+    [base.join("hwmon"), base]
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("hwmon"))
+        .find_map(|entry| fs::read_to_string(entry.path().join("temp1_input")).ok())
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .map(|millis| millis / 1000.0)
+}
+
+/// Temperature of an Unraid disk in Celsius. Returns `None` if it's spun down or not (yet) known.
+fn read_unraid_disk_temperature(
+    props: &DiskProps,
+    read_temp: &dyn Fn(&str) -> Option<f32>,
+) -> Option<f32> {
+    if is_spun_down(props) {
+        return None;
+    }
+    let device = prop(props, "device");
+    let live = if device.starts_with("nvme") {
+        read_temp(device)
+    } else {
+        None
+    };
+    live.or_else(|| prop(props, "temp").parse::<f32>().ok())
+        .or_else(|| {
+            if device.is_empty() {
+                None
+            } else {
+                read_temp(device)
+            }
+        })
+}
+
+/// Displayed temperature of a disk: `Standby`, a number, or `*` if not (yet) known.
+fn format_disk_temperature(celsius: Option<f32>, spun_down: bool, is_f: bool) -> String {
+    match celsius {
+        Some(celsius) => format_temperature(celsius, is_f),
+        None if spun_down => "Standby".to_string(),
+        None => "*".to_string(),
+    }
+}
+
+/// Set the highest temperature of the storage slots, if the individual disks are not known.
+fn add_max_slot_temperature(sensors: &mut HashMap<String, String>) {
+    let max = sensors
+        .iter()
+        .filter(|(label, _)| {
+            (label.starts_with("storage_ssd[") || label.starts_with("storage_hdd["))
+                && label.ends_with("]_temperature")
+        })
+        .filter_map(|(_, value)| value.parse::<i32>().ok())
+        .max();
+    let max = max.map(|value| value.to_string()).unwrap_or_default();
+    add_sensor(sensors, MAX_TEMPERATURE_LABEL, max);
+}
+
+/// Returns `(size, used, free)` in bytes. The filesystem values in disks.ini are in KiB.
+fn unraid_fs_usage(props: &DiskProps) -> Option<(u64, u64, u64)> {
+    let size = prop_u64(props, "fsSize").filter(|size| *size > 0)?;
+    let free = prop_u64(props, "fsFree").unwrap_or(0);
+    let used = prop_u64(props, "fsUsed").unwrap_or_else(|| size.saturating_sub(free));
+    Some((size * 1024, used * 1024, free * 1024))
+}
+
+fn percent(used: u64, size: u64) -> f64 {
+    if size == 0 {
+        0.0
+    } else {
+        ((used as f64 / size as f64) * 100.0).round()
+    }
+}
+
+/// Set all sensors of a storage slot. An empty slot is cleared, since the display process keeps
+/// the last value of sensors that are no longer reported.
+fn add_storage_slot(
+    sensors: &mut HashMap<String, String>,
+    label: &str,
+    temperature: &str,
+    summary: &str,
+    usage_percent: f64,
+    size: u64,
+    used: u64,
+) {
+    add_sensor(sensors, format!("{label}_temperature"), temperature);
+    add_sensor(sensors, format!("{label}['temperature']"), temperature);
+    add_sensor(sensors, format!("{label}_summary"), summary);
+    add_sensor(sensors, format!("{label}_usage_percent"), usage_percent);
+    add_sensor(sensors, format!("{label}['used']"), usage_percent);
+    add_sensor(sensors, format!("{label}_total_size_bytes"), size);
+    add_sensor(sensors, format!("{label}_total_size"), format_bytes(size));
+    add_sensor(sensors, format!("{label}_total_used_bytes"), used);
+    add_sensor(sensors, format!("{label}_total_used"), format_bytes(used));
+    add_sensor(sensors, format!("{label}_used_str"), format_bytes(used));
+}
+
+/// Read the storage sensors from Unraid's disks.ini. Returns `false` if not running on Unraid.
 fn update_unraid_storage_sensors(
     sensors: &mut HashMap<String, String>,
     use_smartctl: bool,
     is_f: bool,
 ) -> bool {
-    let disks_ini_path = Path::new("/var/local/emhttp/disks.ini");
-    if !disks_ini_path.exists() {
-        return false;
-    }
-
-    let Ok(content) = fs::read_to_string(disks_ini_path) else {
+    let Ok(content) = fs::read_to_string(UNRAID_DISKS_INI) else {
         return false;
     };
 
-    let mut current_section = String::new();
-    let mut disk_props: HashMap<String, String> = HashMap::new();
-    let mut disks: HashMap<String, HashMap<String, String>> = HashMap::new();
-
-    for line in content.lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            if !current_section.is_empty() {
-                disks.insert(current_section.clone(), disk_props.clone());
-                disk_props.clear();
-            }
-            current_section = line[1..line.len() - 1].replace('"', "").to_string();
-        } else if let Some((key, val)) = line.split_once('=') {
-            let key = key.trim().to_string();
-            let val = val.trim().trim_matches('"').to_string();
-            disk_props.insert(key, val);
+    let read_temp = |device: &str| {
+        if device.starts_with("nvme") {
+            return read_nvme_temperature(Path::new("/sys"), device);
         }
-    }
-    if !current_section.is_empty() {
-        disks.insert(current_section, disk_props);
-    }
-
-    // Unraid Array Disks: map parity to hdd[0], and disk1..disk5 to hdd[1..5]
-    let array_disk_keys = ["parity", "disk1", "disk2", "disk3", "disk4", "disk5"];
-    let mut array_total_size_bytes: u64 = 0;
-    let mut array_total_used_bytes: u64 = 0;
-    let mut array_total_free_bytes: u64 = 0;
-
-    let mut total_array_disks = 0;
-    let mut active_array_disks = 0;
-
-    for (idx, &disk_key) in array_disk_keys.iter().enumerate() {
-        if let Some(props) = disks.get(disk_key) {
-            total_array_disks += 1;
-            let temp = props.get("temp").map(|s| s.as_str()).unwrap_or("*");
-            let spindown = props.get("spindown").map(|s| s.as_str()).unwrap_or("0");
-            let device = props.get("device").map(|s| s.as_str()).unwrap_or("");
-
-            let is_standby = temp == "*" || spindown == "1";
-            if !is_standby {
-                active_array_disks += 1;
-            }
-
-            let mut final_temp: Option<String> = None;
-
-            if temp != "*" && !temp.is_empty() {
-                final_temp = Some(temp.to_string());
-            } else if use_smartctl && spindown == "0" && !device.is_empty() {
-                // Disk is active in Unraid and SMART polling is enabled; query smartctl safely (won't wake if standby)
-                if let Ok(Some(t)) = get_smartctl_disk_temperature(device) {
-                    final_temp = Some(t.to_string());
-                }
-            }
-
-            let display_temp = match final_temp {
-                Some(t) => {
-                    if is_f {
-                        if let Ok(c) = t.parse::<f32>() {
-                            format!("{:.0}", (c * 1.8 + 32.0).round())
-                        } else {
-                            t
-                        }
-                    } else {
-                        t
-                    }
-                }
-                None => "Standby".to_string(),
-            };
-
-            add_sensor(sensors, format!("storage_hdd[{idx}]_temperature"), &display_temp);
-            add_sensor(sensors, format!("storage_hdd[{idx}]['temperature']"), &display_temp);
-
-            // fsSize, fsFree, fsUsed in disks.ini are in KiB (1024-byte blocks)
-            let fs_size_kb = props.get("fsSize").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let fs_free_kb = props.get("fsFree").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let fs_used_kb = if let Some(used) = props.get("fsUsed").and_then(|s| s.parse::<u64>().ok()) {
-                used
-            } else if fs_size_kb >= fs_free_kb && fs_size_kb > 0 {
-                fs_size_kb - fs_free_kb
-            } else {
-                0
-            };
-
-            let raw_size_kb = props.get("size").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-
-            let (size_bytes, used_bytes, usage_percent) = if fs_size_kb > 0 {
-                let size_b = fs_size_kb * 1024;
-                let used_b = fs_used_kb * 1024;
-                let pct = ((fs_used_kb as f64 / fs_size_kb as f64) * 100.0).round();
-                (size_b, used_b, pct)
-            } else if raw_size_kb > 0 {
-                // Parity disk or unformatted raw array disk
-                let size_b = raw_size_kb * 1024;
-                (size_b, size_b, 100.0)
-            } else {
-                (0, 0, 0.0)
-            };
-
-            if disk_key != "parity" && fs_size_kb > 0 {
-                array_total_size_bytes += size_bytes;
-                array_total_used_bytes += used_bytes;
-                array_total_free_bytes += fs_free_kb * 1024;
-            }
-
-            add_sensor(sensors, format!("storage_hdd[{idx}]_usage_percent"), usage_percent);
-            add_sensor(sensors, format!("storage_hdd[{idx}]['used']"), usage_percent);
-            add_sensor(sensors, format!("storage_hdd[{idx}]_total_size_bytes"), size_bytes);
-            add_sensor(sensors, format!("storage_hdd[{idx}]_total_size"), format_bytes(size_bytes));
-            add_sensor(sensors, format!("storage_hdd[{idx}]_total_used_bytes"), used_bytes);
-            add_sensor(sensors, format!("storage_hdd[{idx}]_total_used"), format_bytes(used_bytes));
-
-            let summary_str = if disk_key == "parity" && size_bytes > 0 {
-                format_parity_summary(size_bytes)
-            } else if size_bytes > 0 {
-                format_disk_summary(used_bytes, size_bytes)
-            } else {
-                "".to_string()
-            };
-            add_sensor(sensors, format!("storage_hdd[{idx}]_summary"), &summary_str);
-            add_sensor(sensors, format!("storage_hdd[{idx}]_used_str"), format_bytes(used_bytes));
+        if !use_smartctl {
+            return None;
         }
+        get_smartctl_disk_temperature(device)
+            .ok()
+            .flatten()
+            .map(|temp| temp as f32)
+    };
+    add_unraid_storage_sensors(sensors, &parse_disks_ini(&content), is_f, &read_temp);
+
+    true
+}
+
+/// # Arguments
+///
+/// * `read_temp`: read the current temperature of an active device. Never called for disks in standby.
+fn add_unraid_storage_sensors(
+    sensors: &mut HashMap<String, String>,
+    disks: &HashMap<String, DiskProps>,
+    is_f: bool,
+    read_temp: &dyn Fn(&str) -> Option<f32>,
+) {
+    // All assigned array disks. Only the first ones fit on the panels, but every disk is relevant for
+    // the array summary and the standby state.
+    let array_disks: Vec<(&str, &DiskProps)> = disks
+        .iter()
+        .filter(|(_, props)| is_assigned(props))
+        .filter_map(|(name, props)| array_disk_order(name).map(|order| (order, name, props)))
+        .sorted_by_key(|(order, _, _)| *order)
+        .map(|(_, name, props)| (name.as_str(), props))
+        .collect();
+
+    let (mut array_size, mut array_used, mut array_free) = (0, 0, 0);
+    let mut active_disks = 0;
+    let mut hdds = 0;
+    let mut active_hdds = 0;
+    let mut max_temperature: Option<f32> = None;
+
+    for (idx, (name, props)) in array_disks.iter().enumerate() {
+        let is_parity = name.starts_with("parity");
+        let active = !is_spun_down(props);
+        active_disks += active as u32;
+        // SSDs never spin down and would prevent the display from ever going to sleep
+        if prop(props, "rotational") != "0" {
+            hdds += 1;
+            active_hdds += active as u32;
+        }
+
+        let fs_usage = unraid_fs_usage(props).filter(|_| !is_parity);
+        if let Some((size, used, free)) = fs_usage {
+            array_size += size;
+            array_used += used;
+            array_free += free;
+        }
+
+        let temperature = read_unraid_disk_temperature(props, read_temp);
+        max_temperature = max_temperature
+            .into_iter()
+            .chain(temperature)
+            .reduce(f32::max);
+
+        if idx >= HDD_SLOTS {
+            continue;
+        }
+        let raw_size = prop_u64(props, "size").unwrap_or(0) * 1024;
+        let (summary, size, used) = match fs_usage {
+            Some((size, used, _)) => (format_disk_summary(used, size), size, used),
+            None if raw_size == 0 => (String::new(), 0, 0),
+            None if is_parity => (format_parity_summary(raw_size), raw_size, raw_size),
+            // not formatted or not mounted
+            None => (format_disk_size(raw_size), raw_size, 0),
+        };
+        add_storage_slot(
+            sensors,
+            &format!("storage_hdd[{idx}]"),
+            &format_disk_temperature(temperature, !active, is_f),
+            &summary,
+            percent(used, size),
+            size,
+            used,
+        );
+    }
+    for idx in array_disks.len()..HDD_SLOTS {
+        add_storage_slot(sensors, &format!("storage_hdd[{idx}]"), "", "", 0.0, 0, 0);
     }
 
     // Export array standby status for screen power management
-    let all_disks_standby = total_array_disks > 0 && active_array_disks == 0;
-    add_sensor(sensors, "unraid_all_disks_standby", all_disks_standby);
-    add_sensor(sensors, "unraid_active_disks", active_array_disks);
-    add_sensor(sensors, "unraid_total_disks", total_array_disks);
+    add_sensor(
+        sensors,
+        "unraid_all_disks_standby",
+        hdds > 0 && active_hdds == 0,
+    );
+    add_sensor(sensors, "unraid_active_disks", active_disks);
+    add_sensor(sensors, "unraid_total_disks", array_disks.len());
 
     // Unraid Array Aggregate Metrics for the MOBO slot on Page 3
-    if array_total_size_bytes > 0 {
-        let used_tb = array_total_used_bytes as f64 / 1_099_511_627_776.0;
-        let total_tb = array_total_size_bytes as f64 / 1_099_511_627_776.0;
-        let array_summary = format!("{:.1}T/{:.0}T", used_tb, total_tb);
-        let array_pct = ((array_total_used_bytes as f64 / array_total_size_bytes as f64) * 100.0).round();
-        add_sensor(sensors, "unraid_array_summary", &array_summary);
-        add_sensor(sensors, "storage_mobo_summary", &array_summary);
-        add_sensor(sensors, "unraid_array_total_size", format_bytes(array_total_size_bytes));
-        add_sensor(sensors, "unraid_array_total_used", format_bytes(array_total_used_bytes));
-        add_sensor(sensors, "unraid_array_free", format_bytes(array_total_free_bytes));
-        add_sensor(sensors, "unraid_array_usage_percent", array_pct);
+    if array_size > 0 {
+        const TB: f64 = 1_099_511_627_776.0;
+        let summary = format!(
+            "{:.1}T/{:.0}T",
+            array_used as f64 / TB,
+            array_size as f64 / TB
+        );
+        add_sensor(sensors, "unraid_array_summary", &summary);
+        add_sensor(sensors, "storage_mobo_summary", &summary);
+        add_sensor(sensors, "unraid_array_total_size", format_bytes(array_size));
+        add_sensor(sensors, "unraid_array_total_used", format_bytes(array_used));
+        add_sensor(sensors, "unraid_array_free", format_bytes(array_free));
+        add_sensor(
+            sensors,
+            "unraid_array_usage_percent",
+            percent(array_used, array_size),
+        );
     }
 
-    // Unraid Cache / Pool Disks: map to storage_ssd[x]
-    let mut pool_disks: Vec<&HashMap<String, String>> = Vec::new();
-    for (name, props) in &disks {
-        if name.starts_with("cache") || props.get("type").map(|s| s.as_str()) == Some("Pool") {
-            pool_disks.push(props);
+    // Pool disks: map to storage_ssd[x]. Unraid uses the type `Cache` for all pools, whatever their name.
+    let pool_disks: Vec<(&str, &DiskProps)> = disks
+        .iter()
+        .filter(|(name, props)| {
+            is_assigned(props) && (prop(props, "type") == "Cache" || name.starts_with("cache"))
+        })
+        .map(|(name, props)| (name.as_str(), props))
+        .sorted_by_key(|(name, _)| split_pool_disk_name(name))
+        .collect();
+
+    for (idx, (name, props)) in pool_disks.iter().enumerate() {
+        let temperature = read_unraid_disk_temperature(props, read_temp);
+        max_temperature = max_temperature
+            .into_iter()
+            .chain(temperature)
+            .reduce(f32::max);
+
+        if idx >= SSD_SLOTS {
+            continue;
         }
+        let raw_size = prop_u64(props, "size").unwrap_or(0) * 1024;
+        let (summary, size, used) = if let Some((size, used, _)) = unraid_fs_usage(props) {
+            (format_disk_summary(used, size), size, used)
+        } else {
+            // The usage of a pool with multiple disks is only available in the first disk
+            let (pool, number) = split_pool_disk_name(name);
+            let first_disk = pool_disks.iter().position(|(first, first_props)| {
+                number > 0 && *first == pool && unraid_fs_usage(first_props).is_some()
+            });
+            let summary = match first_disk {
+                Some(first_idx) => format!("+SSD{}", first_idx + 1),
+                None if raw_size == 0 => String::new(),
+                // not formatted or not mounted
+                None => format_disk_size(raw_size),
+            };
+            (summary, raw_size, 0)
+        };
+        add_storage_slot(
+            sensors,
+            &format!("storage_ssd[{idx}]"),
+            &format_disk_temperature(temperature, is_spun_down(props), is_f),
+            &summary,
+            percent(used, size),
+            size,
+            used,
+        );
     }
-    pool_disks.sort_by_key(|p| p.get("name").cloned().unwrap_or_default());
-
-    for (idx, props) in pool_disks.iter().take(5).enumerate() {
-        if let Some(temp) = props.get("temp") {
-            if temp != "*" && !temp.is_empty() {
-                let disp_temp = if is_f {
-                    if let Ok(c) = temp.parse::<f32>() {
-                        format!("{:.0}", (c * 1.8 + 32.0).round())
-                    } else {
-                        temp.to_string()
-                    }
-                } else {
-                    temp.to_string()
-                };
-                add_sensor(sensors, format!("storage_ssd[{idx}]_temperature"), &disp_temp);
-                add_sensor(sensors, format!("storage_ssd[{idx}]['temperature']"), &disp_temp);
-            }
-        }
-        let fs_size_kb = props.get("fsSize").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let fs_free_kb = props.get("fsFree").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let fs_used_kb = if let Some(used) = props.get("fsUsed").and_then(|s| s.parse::<u64>().ok()) {
-            used
-        } else if fs_size_kb >= fs_free_kb && fs_size_kb > 0 {
-            fs_size_kb - fs_free_kb
-        } else {
-            0
-        };
-
-        let raw_size_kb = props.get("size").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let (size_bytes, used_bytes, usage_percent) = if fs_size_kb > 0 {
-            let size_b = fs_size_kb * 1024;
-            let used_b = fs_used_kb * 1024;
-            let pct = ((fs_used_kb as f64 / fs_size_kb as f64) * 100.0).round();
-            (size_b, used_b, pct)
-        } else if raw_size_kb > 0 {
-            let size_b = raw_size_kb * 1024;
-            (size_b, 0, 0.0)
-        } else {
-            (0, 0, 0.0)
-        };
-
-        add_sensor(sensors, format!("storage_ssd[{idx}]_usage_percent"), usage_percent);
-        add_sensor(sensors, format!("storage_ssd[{idx}]['used']"), usage_percent);
-        add_sensor(sensors, format!("storage_ssd[{idx}]_total_size_bytes"), size_bytes);
-        add_sensor(sensors, format!("storage_ssd[{idx}]_total_size"), format_bytes(size_bytes));
-        add_sensor(sensors, format!("storage_ssd[{idx}]_total_used_bytes"), used_bytes);
-        add_sensor(sensors, format!("storage_ssd[{idx}]_total_used"), format_bytes(used_bytes));
-
-        let summary_str = if size_bytes > 0 {
-            format_disk_summary(used_bytes, size_bytes)
-        } else {
-            "".to_string()
-        };
-        add_sensor(sensors, format!("storage_ssd[{idx}]_summary"), &summary_str);
-        add_sensor(sensors, format!("storage_ssd[{idx}]_used_str"), format_bytes(used_bytes));
+    for idx in pool_disks.len()..SSD_SLOTS {
+        add_storage_slot(sensors, &format!("storage_ssd[{idx}]"), "", "", 0.0, 0, 0);
     }
 
-    true
+    let all_spun_down = array_disks
+        .iter()
+        .chain(&pool_disks)
+        .all(|(_, props)| is_spun_down(props));
+    let max_temperature = if array_disks.is_empty() && pool_disks.is_empty() {
+        String::new()
+    } else {
+        format_disk_temperature(max_temperature, all_spun_down, is_f)
+    };
+    add_sensor(sensors, MAX_TEMPERATURE_LABEL, max_temperature);
 }
 
 fn update_linux_storage_sensors(
@@ -2529,8 +2869,14 @@ mod tests {
         assert_eq!(
             vm_items,
             vec![
-                ("HomeAssistant".to_string(), "Up \u{2022} 2C / 4G".to_string()),
-                ("Windows 11".to_string(), "Off \u{2022} 8C / 16G".to_string()),
+                (
+                    "HomeAssistant".to_string(),
+                    "Up \u{2022} 2C / 4G".to_string()
+                ),
+                (
+                    "Windows 11".to_string(),
+                    "Off \u{2022} 8C / 16G".to_string()
+                ),
             ]
         );
 
@@ -2538,11 +2884,303 @@ mod tests {
     }
 
     #[test]
+    fn test_vm_name_with_xml_entities() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("A & B.xml"),
+            "<domain><name>A &amp; B</name><vcpu>1</vcpu></domain>",
+        )
+        .unwrap();
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join("A & B.xml"), "<domstatus state='running'>").unwrap();
+
+        let vms = collect_vms(root.path(), run.path()).unwrap();
+        assert_eq!(vms[0].name, "A & B");
+        assert_eq!(vms[0].state, "running");
+        assert_eq!(decode_xml_entities("&amp;lt;"), "&lt;");
+    }
+
+    fn unraid_disk(name: &str, extra: &str) -> String {
+        format!("[\"{name}\"]\nname=\"{name}\"\n{extra}\n")
+    }
+
+    fn unraid_sensors(ini: &str) -> HashMap<String, String> {
+        let mut sensors = HashMap::new();
+        let read_temp = |dev: &str| {
+            assert_ne!(dev, "sleeping", "disk in standby must not be accessed");
+            (dev == "nvme1n1").then_some(51.0)
+        };
+        add_unraid_storage_sensors(&mut sensors, &parse_disks_ini(ini), false, &read_temp);
+        sensors
+    }
+
+    #[test]
+    fn test_unraid_all_array_disks_are_considered() {
+        let gib = 1024 * 1024_u64;
+        let mut ini = unraid_disk("parity", "device=\"\"\nstatus=\"DISK_NP_DSBL\"\ntemp=\"*\"");
+        for nr in 1..=7 {
+            ini += &unraid_disk(
+                &format!("disk{nr}"),
+                &format!(
+                    "device=\"sleeping\"\ntemp=\"*\"\nspundown=\"1\"\nrotational=\"1\"\nfsSize=\"{}\"\nfsFree=\"{}\"",
+                    2048 * gib,
+                    1024 * gib
+                ),
+            );
+        }
+        let sensors = unraid_sensors(&ini);
+        // the unassigned parity slot must not use up a display slot
+        assert_eq!(sensors["storage_hdd[0]_summary"], "1.0T/2T");
+        assert_eq!(sensors["storage_hdd[5]_temperature"], "Standby");
+        assert_eq!(sensors["unraid_array_summary"], "7.0T/14T");
+        assert_eq!(sensors["unraid_total_disks"], "7");
+        assert_eq!(sensors["unraid_all_disks_standby"], "true");
+
+        // a single active disk which isn't shown on the panels must keep the display on
+        ini += &unraid_disk(
+            "disk8",
+            "device=\"sdh\"\ntemp=\"38\"\nspundown=\"0\"\nrotational=\"1\"",
+        );
+        let sensors = unraid_sensors(&ini);
+        assert_eq!(sensors["unraid_all_disks_standby"], "false");
+        assert_eq!(sensors["unraid_active_disks"], "1");
+    }
+
+    #[test]
+    fn test_unraid_temperatures_and_order() {
+        let ini = unraid_disk("disk10", "device=\"sdj\"\ntemp=\"40\"\nspundown=\"0\"")
+            + &unraid_disk("disk2", "device=\"sdc\"\ntemp=\"*\"\nspundown=\"0\"")
+            + &unraid_disk("parity2", "device=\"sdb\"\ntemp=\"32\"\nspundown=\"0\"")
+            + &unraid_disk("parity", "device=\"sda\"\ntemp=\"31\"\nspundown=\"0\"")
+            + &unraid_disk("flash", "device=\"sdz\"\ntemp=\"*\"\ntype=\"Flash\"");
+        let sensors = unraid_sensors(&ini);
+        let temps: Vec<&str> = (0..6)
+            .map(|i| sensors[&format!("storage_hdd[{i}]_temperature")].as_str())
+            .collect();
+        // active without a known temperature is not standby
+        assert_eq!(temps, vec!["31", "32", "*", "40", "", ""]);
+        assert_eq!(sensors["unraid_total_disks"], "4");
+        assert_eq!(sensors["unraid_active_disks"], "4");
+    }
+
+    #[test]
+    fn test_unraid_standby_ignores_ssds_and_supports_missing_spundown() {
+        let ini = unraid_disk("disk1", "device=\"sleeping\"\ntemp=\"*\"")
+            + &unraid_disk(
+                "disk2",
+                "device=\"nvme0n1\"\ntemp=\"44\"\nspundown=\"0\"\nrotational=\"0\"",
+            );
+        let sensors = unraid_sensors(&ini);
+        assert_eq!(sensors["unraid_all_disks_standby"], "true");
+        assert_eq!(sensors["unraid_active_disks"], "1");
+    }
+
+    #[test]
+    fn test_unraid_pools_with_custom_name() {
+        let ini = unraid_disk(
+            "nvmepool",
+            "device=\"nvme1n1\"\ntype=\"Cache\"\ntemp=\"44\"\nspundown=\"0\"\nfsSize=\"2147483648\"\nfsFree=\"1073741824\"",
+        ) + &unraid_disk(
+            "apps",
+            "device=\"nvme0n1\"\ntype=\"Cache\"\ntemp=\"39\"\nspundown=\"0\"",
+        ) + &unraid_disk(
+            "cache",
+            "device=\"\"\ntype=\"Cache\"\nstatus=\"DISK_NP\"\ntemp=\"*\"",
+        );
+        let sensors = unraid_sensors(&ini);
+        // falls back to disks.ini if there is no live value
+        assert_eq!(sensors["storage_ssd[0]_temperature"], "39");
+        // live value of the slot's own device
+        assert_eq!(sensors["storage_ssd[1]_temperature"], "51");
+        assert_eq!(sensors["storage_ssd[1]_summary"], "1.0T/2T");
+        assert_eq!(sensors["storage_ssd[2]_temperature"], "");
+        // no array: never report standby
+        assert_eq!(sensors["unraid_all_disks_standby"], "false");
+    }
+
+    fn unraid_pool_disk(name: &str, extra: &str) -> String {
+        let common =
+            "device=\"nvme0n1\"\ntype=\"Cache\"\ntemp=\"40\"\nspundown=\"0\"\nsize=\"2147483648\"";
+        unraid_disk(name, &format!("{common}\n{extra}"))
+    }
+
+    fn ssd_summaries(ini: &str) -> Vec<String> {
+        let sensors = unraid_sensors(ini);
+        (0..SSD_SLOTS)
+            .map(|idx| sensors[&format!("storage_ssd[{idx}]_summary")].clone())
+            .collect()
+    }
+
+    #[test]
+    fn test_unraid_pool_with_multiple_disks() {
+        let usage = "fsSize=\"2147483648\"\nfsFree=\"1073741824\"";
+        let no_usage = "fsSize=\"0\"\nfsFree=\"0\"";
+
+        // mirror, and disks in numerical order
+        let ini = unraid_pool_disk("cache10", "")
+            + &unraid_pool_disk("cache2", no_usage)
+            + &unraid_pool_disk("cache", usage);
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "+SSD1", "+SSD1", "", ""]);
+
+        // separate pools always show their own usage, whatever their name
+        let ini = unraid_pool_disk("cache", usage) + &unraid_pool_disk("scratch", usage);
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "1.0T/2T", "", "", ""]);
+        let ini = unraid_pool_disk("cache", usage) + &unraid_pool_disk("cache2", usage);
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "1.0T/2T", "", "", ""]);
+
+        // refers to the disk of the same pool
+        let ini = unraid_pool_disk("apps", usage)
+            + &unraid_pool_disk("cache", usage)
+            + &unraid_pool_disk("cache2", "");
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "1.0T/2T", "+SSD2", "", ""]);
+
+        // not formatted, and a pool which isn't mounted
+        let ini = unraid_pool_disk("apps", usage)
+            + &unraid_pool_disk("scratch", "")
+            + &unraid_pool_disk("vms", "")
+            + &unraid_pool_disk("vms2", "");
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "2T", "2T", "2T", ""]);
+    }
+
+    #[test]
+    fn test_unraid_max_temperature() {
+        let max = |ini: &str| unraid_sensors(ini)["storage_max_temperature"].clone();
+        let hdd = |nr: u8, temp: &str, spundown: u8| {
+            let device = if spundown == 1 { "sleeping" } else { "sda" };
+            unraid_disk(
+                &format!("disk{nr}"),
+                &format!("device=\"{device}\"\ntemp=\"{temp}\"\nspundown=\"{spundown}\""),
+            )
+        };
+        let sleeping: String = (1..=6).map(|nr| hdd(nr, "*", 1)).collect();
+
+        assert_eq!(max(""), "");
+        assert_eq!(max(&sleeping), "Standby");
+        assert_eq!(
+            max(&(sleeping.clone() + &unraid_pool_disk("cache", ""))),
+            "40"
+        );
+        // disks without a slot are included
+        let ini = sleeping.clone() + &unraid_pool_disk("cache", "") + &hdd(7, "55", 0);
+        assert_eq!(max(&ini), "55");
+        // active, but temperature not known
+        assert_eq!(max(&(sleeping + &hdd(7, "*", 0))), "*");
+    }
+
+    #[test]
+    fn test_max_slot_temperature() {
+        let mut sensors = HashMap::new();
+        add_max_slot_temperature(&mut sensors);
+        assert_eq!(sensors[MAX_TEMPERATURE_LABEL], "");
+        for (label, value) in [
+            ("storage_ssd[0]_temperature", "9"),
+            ("storage_hdd[1]_temperature", "41"),
+            ("storage_hdd[2]_temperature", "Standby"),
+            ("storage_hdd[2]_usage_percent", "80"),
+            ("temperature_cpu", "70"),
+        ] {
+            add_sensor(&mut sensors, label, value);
+        }
+        add_max_slot_temperature(&mut sensors);
+        assert_eq!(sensors[MAX_TEMPERATURE_LABEL], "41");
+    }
+
+    #[test]
+    fn test_read_nvme_temperature() {
+        let sys = tempfile::tempdir().unwrap();
+        for (path, value) in [
+            ("class/nvme/nvme0/hwmon3", "41850\n"),
+            ("class/nvme/nvme1/hwmon/hwmon4", "52000\n"),
+        ] {
+            let dir = sys.path().join(path);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("temp1_input"), value).unwrap();
+        }
+        assert_eq!(read_nvme_temperature(sys.path(), "nvme0n1"), Some(41.85));
+        assert_eq!(read_nvme_temperature(sys.path(), "nvme1n1"), Some(52.0));
+        assert_eq!(read_nvme_temperature(sys.path(), "nvme2n1"), None);
+        assert_eq!(read_nvme_temperature(sys.path(), "sda"), None);
+    }
+
+    #[test]
+    fn test_refresh_intervals() {
+        assert_eq!(effective_interval(0, Some(5)), Duration::ZERO);
+        assert_eq!(effective_interval(2, None), Duration::from_secs(2));
+        assert_eq!(effective_interval(2, Some(5)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_modified_settings_end_waiting() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), r#"{"sensors":{"sensorRefreshSeconds":300}}"#).unwrap();
+        let mut source = SysinfoSource::new(Some(tmp.path().to_path_buf()), None, None);
+        source.check_reload_settings();
+        assert_eq!(source.sensor_refresh(2), Duration::from_secs(300));
+
+        // not modified: wait for the full duration
+        let start = Instant::now();
+        source.wait_for_update(Duration::from_millis(300));
+        assert!(start.elapsed() >= Duration::from_millis(300));
+
+        let path = tmp.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            sleep(Duration::from_millis(100));
+            fs::write(path, r#"{"sensors":{"sensorRefreshSeconds":5}}"#).unwrap();
+        });
+        let start = Instant::now();
+        source.wait_for_update(source.sensor_refresh(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        writer.join().unwrap();
+        assert!(source.check_reload_settings());
+        assert_eq!(source.sensor_refresh(2), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_fallback_temperatures_are_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = SysinfoSource::new(Some(dir.path().join("settings.json")), None, None);
+        let labels = [
+            "motherboard_temperature",
+            "temperature_motherboard",
+            "temperature_memory",
+        ];
+        // values of a previous update
+        let mut sensors: HashMap<String, String> = labels
+            .iter()
+            .map(|label| (label.to_string(), "stale".to_string()))
+            .collect();
+        source.refresh();
+        source.update_sensors(&mut sensors).unwrap();
+        for label in labels {
+            assert_ne!(sensors.get(label).map(String::as_str), Some("stale"));
+        }
+    }
+
+    #[test]
+    fn test_line_breaks_cannot_inject_sensors() {
+        let mut sensors = HashMap::new();
+        add_sensor(&mut sensors, "name", "a\nunraid_all_disks_standby: true\r");
+        assert_eq!(sensors["name"], "a unraid_all_disks_standby: true ");
+    }
+
+    #[test]
     fn test_docker_duration_and_items() {
-        assert_eq!(parse_docker_duration("Up 3 days (healthy)"), Some("3d".to_string()));
-        assert_eq!(parse_docker_duration("Up About an hour"), Some("1h".to_string()));
-        assert_eq!(parse_docker_duration("Exited (1) 5 minutes ago"), Some("5m".to_string()));
-        assert_eq!(parse_docker_duration("Exited (137) 2 weeks ago"), Some("2w".to_string()));
+        assert_eq!(
+            parse_docker_duration("Up 3 days (healthy)"),
+            Some("3d".to_string())
+        );
+        assert_eq!(
+            parse_docker_duration("Up About an hour"),
+            Some("1h".to_string())
+        );
+        assert_eq!(
+            parse_docker_duration("Exited (1) 5 minutes ago"),
+            Some("5m".to_string())
+        );
+        assert_eq!(
+            parse_docker_duration("Exited (137) 2 weeks ago"),
+            Some("2w".to_string())
+        );
 
         let c_up = ContainerInfo {
             name: "plex".to_string(),
