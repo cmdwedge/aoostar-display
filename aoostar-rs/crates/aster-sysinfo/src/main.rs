@@ -700,6 +700,16 @@ impl SysinfoSource {
             );
         }
 
+        // The sensors are kept between updates. The fallback values below are only used if there's no
+        // component: remove the previous values, otherwise a fallback value would never be updated.
+        for label in [
+            "motherboard_temperature",
+            "temperature_motherboard",
+            "temperature_memory",
+        ] {
+            sensors.remove(label);
+        }
+
         // Components temperature:
         let mut nvme_component_idx = 0;
         for component in &self.components {
@@ -2913,6 +2923,27 @@ mod tests {
         assert_eq!(effective_interval(0, Some(5)), Duration::ZERO);
         assert_eq!(effective_interval(2, None), Duration::from_secs(2));
         assert_eq!(effective_interval(2, Some(5)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_fallback_temperatures_are_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = SysinfoSource::new(Some(dir.path().join("settings.json")), None, None);
+        let labels = [
+            "motherboard_temperature",
+            "temperature_motherboard",
+            "temperature_memory",
+        ];
+        // values of a previous update
+        let mut sensors: HashMap<String, String> = labels
+            .iter()
+            .map(|label| (label.to_string(), "stale".to_string()))
+            .collect();
+        source.refresh();
+        source.update_sensors(&mut sensors).unwrap();
+        for label in labels {
+            assert_ne!(sensors.get(label).map(String::as_str), Some("stale"));
+        }
     }
 
     #[test]

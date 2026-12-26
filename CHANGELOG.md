@@ -26,6 +26,7 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 - A single invalid request could crash the display process, even without knowing the password. The `tiny_http` library was
   replaced with a minimal server that limits the size, duration, and number of requests.
 - Panels 1 and 2 showed the unit ℃ if Fahrenheit was selected.
+- The mainboard temperature on panel 2 was never updated if it was read from a fallback sensor.
 - VM names with special characters like `&` were always shown as stopped.
 - The metrics collector was not restarted after an error.
 - An unrelated serial device could be used if the display was not found.
