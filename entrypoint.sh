@@ -73,7 +73,7 @@ fi
 # ------------------------------------------------------------------------------
 mkdir -p /config /tmp/sensors
 
-BUNDLED_ASSET_VERSION="3"
+BUNDLED_ASSET_VERSION="4"
 ASSET_MARKER="/config/.bundled_assets_version"
 
 if [ ! -f /config/monitor.json ]; then
@@ -82,9 +82,9 @@ if [ ! -f /config/monitor.json ]; then
     echo "$BUNDLED_ASSET_VERSION" > "$ASSET_MARKER"
     chmod -R u+rwX,go+rX /config/ 2>/dev/null || true
 else
-    # Migrate known legacy or pre-v3 Panel 3 layout coordinates once (backing up to .bak)
-    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "unraid_array_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 345'; then
-        log_info "Updating /config/monitor.json to polished Panel 3 layout (backup saved to /config/monitor.json.bak)..."
+    # Migrate known legacy, pre-v3 Panel 3, or pre-v4 (no Docker/VM panels) monitor.json once (backup to .bak)
+    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "unraid_array_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 345' || ! grep -q "docker_summary" /config/monitor.json 2>/dev/null; then
+        log_info "Updating /config/monitor.json to include Docker & VM panels (backup saved to /config/monitor.json.bak)..."
         cp /config/monitor.json /config/monitor.json.bak
         cp /app/default-cfg/monitor.json /config/monitor.json
     fi
@@ -112,7 +112,7 @@ fi
 if [ ! -d /config/sensor-mapping ]; then
     mkdir -p /config/sensor-mapping
     cp -r /app/default-cfg/sensor-mapping/* /config/sensor-mapping/ 2>/dev/null || true
-elif [ -f /config/sensor-mapping/sysinfo-to-aoostar.cfg ] && (grep -q "enp100s0f1np1" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null || ! grep -q "unraid_array_summary" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null); then
+elif [ -f /config/sensor-mapping/sysinfo-to-aoostar.cfg ] && (grep -q "enp100s0f1np1" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null || ! grep -q "unraid_array_summary" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null || ! grep -q "docker_summary" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null); then
     log_info "Updating /config/sensor-mapping/sysinfo-to-aoostar.cfg with latest sensor mappings (backup saved to .bak)..."
     cp /config/sensor-mapping/sysinfo-to-aoostar.cfg /config/sensor-mapping/sysinfo-to-aoostar.cfg.bak
     cp /app/default-cfg/sensor-mapping/sysinfo-to-aoostar.cfg /config/sensor-mapping/sysinfo-to-aoostar.cfg

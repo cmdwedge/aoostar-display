@@ -7,7 +7,7 @@
 use clap::Parser;
 use env_logger::Env;
 use itertools::Itertools;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use regex::Regex;
 use std::cmp::PartialEq;
 use std::collections::HashMap;
@@ -314,6 +314,13 @@ pub struct SysinfoSource {
     pub cli_smartctl: bool,
     pub settings_smartctl: Option<bool>,
     last_reported_iface: Option<String>,
+    pinned_containers: Vec<String>,
+    pinned_vms: Vec<String>,
+    docker_socket: PathBuf,
+    libvirt_config_dir: PathBuf,
+    libvirt_run_dir: PathBuf,
+    docker_status_msg: Option<String>,
+    vm_status_msg: Option<String>,
 }
 
 impl Default for SysinfoSource {
@@ -364,6 +371,14 @@ impl SysinfoSource {
 
         let settings_smartctl = read_setting_from_file(&effective_settings, "enableSmart")
             .and_then(|v| v.parse::<bool>().ok());
+        let (pinned_containers, pinned_vms) = read_pinned_lists(&effective_settings);
+        let env_path = |key: &str, default: &str| {
+            std::env::var(key)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(default))
+        };
 
         Self {
             sys: System::new_all(),
@@ -380,6 +395,13 @@ impl SysinfoSource {
             cli_smartctl: false,
             settings_smartctl,
             last_reported_iface: None,
+            pinned_containers,
+            pinned_vms,
+            docker_socket: env_path("DOCKER_SOCKET", "/var/run/docker.sock"),
+            libvirt_config_dir: env_path("LIBVIRT_CONFIG_DIR", "/etc/libvirt/qemu"),
+            libvirt_run_dir: env_path("LIBVIRT_RUN_DIR", "/var/run/libvirt/qemu"),
+            docker_status_msg: None,
+            vm_status_msg: None,
         }
     }
 
@@ -399,6 +421,16 @@ impl SysinfoSource {
         self.last_settings_mtime = Some(mtime);
 
         let mut changed = false;
+
+        let (pinned_containers, pinned_vms) = read_pinned_lists(&self.settings_path);
+        if pinned_containers != self.pinned_containers {
+            info!("Reloaded docker.pinnedContainers: {:?}", pinned_containers);
+            self.pinned_containers = pinned_containers;
+        }
+        if pinned_vms != self.pinned_vms {
+            info!("Reloaded vms.pinnedVms: {:?}", pinned_vms);
+            self.pinned_vms = pinned_vms;
+        }
 
         if let Some(u) = read_setting_from_file(&self.settings_path, "tempUnit") {
             let new_is_f = u.to_uppercase().starts_with('F');
@@ -989,8 +1021,459 @@ impl SysinfoSource {
             add_sensor(sensors, "net_default_bytes_per_sec", current_bps);
         }
 
+        self.update_docker_sensors(sensors);
+        self.update_vm_sensors(sensors);
+
         Ok(())
     }
+
+    fn update_docker_sensors(&mut self, sensors: &mut HashMap<String, String>) {
+        let result = if self.docker_socket.exists() {
+            docker_api_get(&self.docker_socket, "/containers/json?all=1")
+                .map(|body| parse_docker_containers(&body))
+        } else {
+            Err(format!("Docker socket {:?} not mounted", self.docker_socket).into())
+        };
+
+        match result {
+            Ok(containers) => {
+                let total = containers.len();
+                let running = containers.iter().filter(|c| c.is_running()).count();
+                let problems = containers.iter().filter(|c| c.is_problem()).count();
+                let stopped = total - running;
+
+                let msg = "ok".to_string();
+                if self.docker_status_msg.as_ref() != Some(&msg) {
+                    info!("Docker monitor: connected to {:?} ({running}/{total} containers running)", self.docker_socket);
+                    self.docker_status_msg = Some(msg);
+                }
+
+                add_sensor(sensors, "docker_available", true);
+                add_sensor(sensors, "docker_total", total);
+                add_sensor(sensors, "docker_running", running);
+                add_sensor(sensors, "docker_problems", problems);
+                add_sensor(sensors, "docker_summary", format!("{running}/{total} UP"));
+                add_sensor(
+                    sensors,
+                    "docker_health_summary",
+                    match problems {
+                        0 => "All Healthy".to_string(),
+                        1 => "1 Issue!".to_string(),
+                        n => format!("{n} Issues!"),
+                    },
+                );
+                add_sensor(sensors, "docker_running_summary", format!("Running: {running}"));
+                add_sensor(sensors, "docker_stopped_summary", format!("Stopped: {stopped}"));
+
+                let mut names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+                names.sort_by_key(|n| n.to_lowercase());
+                add_sensor(sensors, "docker_all_containers", names.join("|"));
+
+                let slots = build_docker_slots(&containers, &self.pinned_containers);
+                write_slots(sensors, "docker_slot", &slots);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if self.docker_status_msg.as_ref() != Some(&msg) {
+                    warn!("Docker monitor unavailable: {msg}");
+                    self.docker_status_msg = Some(msg);
+                }
+                add_sensor(sensors, "docker_available", false);
+                add_sensor(sensors, "docker_summary", "N/A");
+                add_sensor(sensors, "docker_health_summary", "Not Mounted");
+                add_sensor(sensors, "docker_running_summary", "");
+                add_sensor(sensors, "docker_stopped_summary", "");
+                add_sensor(sensors, "docker_all_containers", "");
+                write_slots(sensors, "docker_slot", &[]);
+            }
+        }
+    }
+
+    fn update_vm_sensors(&mut self, sensors: &mut HashMap<String, String>) {
+        match collect_vms(&self.libvirt_config_dir, &self.libvirt_run_dir) {
+            Some(vms) => {
+                let total = vms.len();
+                let running = vms.iter().filter(|v| v.state == "running").count();
+                let paused = vms.iter().filter(|v| v.is_paused()).count();
+                let stopped = total - running - paused;
+                let active: Vec<&VmInfo> = vms.iter().filter(|v| v.is_active()).collect();
+                let vcpus: u32 = active.iter().map(|v| v.vcpus).sum();
+                let mem_kib: u64 = active.iter().map(|v| v.mem_kib).sum();
+
+                let msg = "ok".to_string();
+                if self.vm_status_msg.as_ref() != Some(&msg) {
+                    info!("VM monitor: reading {:?} ({running}/{total} VMs running)", self.libvirt_config_dir);
+                    self.vm_status_msg = Some(msg);
+                }
+
+                add_sensor(sensors, "vm_available", true);
+                add_sensor(sensors, "vm_total", total);
+                add_sensor(sensors, "vm_running", running);
+                add_sensor(sensors, "vm_summary", format!("{running}/{total} UP"));
+                add_sensor(
+                    sensors,
+                    "vm_status_summary",
+                    if paused > 0 {
+                        format!("Up: {running}  Paused: {paused}")
+                    } else {
+                        format!("Running: {running}")
+                    },
+                );
+                add_sensor(sensors, "vm_stopped_summary", format!("Stopped: {stopped}"));
+                add_sensor(
+                    sensors,
+                    "vm_alloc_summary",
+                    format!("{vcpus} vCPU / {}", format_vm_memory(mem_kib)),
+                );
+
+                let mut names: Vec<&str> = vms.iter().map(|v| v.name.as_str()).collect();
+                names.sort_by_key(|n| n.to_lowercase());
+                add_sensor(sensors, "vm_all_vms", names.join("|"));
+
+                let slots = build_vm_slots(&vms, &self.pinned_vms);
+                write_slots(sensors, "vm_slot", &slots);
+            }
+            None => {
+                let msg = format!("libvirt config {:?} not mounted or VM service stopped", self.libvirt_config_dir);
+                if self.vm_status_msg.as_ref() != Some(&msg) {
+                    info!("VM monitor unavailable: {msg}");
+                    self.vm_status_msg = Some(msg);
+                }
+                add_sensor(sensors, "vm_available", false);
+                add_sensor(sensors, "vm_summary", "N/A");
+                add_sensor(sensors, "vm_status_summary", "Not Mounted");
+                add_sensor(sensors, "vm_stopped_summary", "");
+                add_sensor(sensors, "vm_alloc_summary", "");
+                add_sensor(sensors, "vm_all_vms", "");
+                write_slots(sensors, "vm_slot", &[]);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------
+// Docker & VM status collectors (Panels 4 & 5)
+// ------------------------------------------------------------------------------
+
+const MAX_WATCH_SLOTS: usize = 8;
+const MAX_SLOT_NAME_CHARS: usize = 10;
+
+/// Read pinned Docker container and VM names from settings.json (`docker.pinnedContainers`, `vms.pinnedVms`).
+pub fn read_pinned_lists(path: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(content) = fs::read_to_string(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return (Vec::new(), Vec::new());
+    };
+    let list = |section: &str, key: &str| -> Vec<String> {
+        root.get(section)
+            .and_then(|s| s.get(key))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(MAX_WATCH_SLOTS)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (list("docker", "pinnedContainers"), list("vms", "pinnedVms"))
+}
+
+fn write_slots(sensors: &mut HashMap<String, String>, prefix: &str, slots: &[String]) {
+    for idx in 0..MAX_WATCH_SLOTS {
+        let value = slots.get(idx).map(|s| s.as_str()).unwrap_or("");
+        add_sensor(sensors, format!("{prefix}[{idx}]"), value);
+    }
+}
+
+/// Compact `name: State` label that fits inside a single LCD pill.
+pub fn format_slot(name: &str, state: &str) -> String {
+    let display = if name.chars().count() > MAX_SLOT_NAME_CHARS {
+        let mut short: String = name.chars().take(MAX_SLOT_NAME_CHARS - 1).collect();
+        short.push('\u{2026}');
+        short
+    } else {
+        name.to_string()
+    };
+    format!("{display}: {state}")
+}
+
+#[derive(Debug, Clone)]
+pub struct ContainerInfo {
+    pub name: String,
+    pub state: String,
+    pub status: String,
+}
+
+impl ContainerInfo {
+    pub fn is_running(&self) -> bool {
+        self.state == "running"
+    }
+
+    pub fn is_unhealthy(&self) -> bool {
+        self.status.contains("(unhealthy)")
+    }
+
+    /// Exit code from Docker's human status, e.g. `Exited (1) 5 minutes ago`.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.status
+            .strip_prefix("Exited (")?
+            .split(')')
+            .next()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// Crashed, unhealthy, restart-looping or dead. Intentional stops (exit 0, or 137/143 from
+    /// `docker stop` SIGKILL/SIGTERM) are NOT treated as problems.
+    pub fn is_problem(&self) -> bool {
+        if self.is_unhealthy() {
+            return true;
+        }
+        match self.state.as_str() {
+            "restarting" | "dead" => true,
+            "exited" => !matches!(self.exit_code(), None | Some(0) | Some(137) | Some(143)),
+            _ => false,
+        }
+    }
+
+    pub fn short_state(&self) -> &'static str {
+        if self.is_unhealthy() {
+            return "Issue";
+        }
+        match self.state.as_str() {
+            "running" => "Up",
+            "paused" => "Paused",
+            "restarting" => "Restart",
+            "dead" => "Dead",
+            "exited" if self.is_problem() => "Crash",
+            _ => "Off",
+        }
+    }
+}
+
+pub fn parse_docker_containers(json: &str) -> Vec<ContainerInfo> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|c| {
+            let name = c
+                .get("Names")?
+                .as_array()?
+                .first()?
+                .as_str()?
+                .trim_start_matches('/')
+                .to_string();
+            let state = c
+                .get("State")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let status = c
+                .get("Status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(ContainerInfo { name, state, status })
+        })
+        .collect()
+}
+
+/// Slot order: unpinned problem containers always surface first, then pinned containers in the
+/// user's chosen order. With nothing pinned, running containers fill the remaining slots A-Z.
+pub fn build_docker_slots(containers: &[ContainerInfo], pinned: &[String]) -> Vec<String> {
+    let is_pinned = |name: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(name));
+    let mut slots: Vec<String> = Vec::new();
+
+    let mut problems: Vec<&ContainerInfo> = containers
+        .iter()
+        .filter(|c| c.is_problem() && !is_pinned(&c.name))
+        .collect();
+    problems.sort_by_key(|c| c.name.to_lowercase());
+    slots.extend(problems.iter().map(|c| format_slot(&c.name, c.short_state())));
+
+    if pinned.is_empty() {
+        let mut running: Vec<&ContainerInfo> = containers
+            .iter()
+            .filter(|c| c.is_running() && !c.is_problem())
+            .collect();
+        running.sort_by_key(|c| c.name.to_lowercase());
+        slots.extend(running.iter().map(|c| format_slot(&c.name, c.short_state())));
+    } else {
+        for p in pinned {
+            match containers.iter().find(|c| c.name.eq_ignore_ascii_case(p)) {
+                Some(c) => slots.push(format_slot(&c.name, c.short_state())),
+                None => slots.push(format_slot(p, "Missing")),
+            }
+        }
+    }
+
+    slots.truncate(MAX_WATCH_SLOTS);
+    slots
+}
+
+/// Minimal HTTP/1.0 GET over the Docker Unix socket (HTTP/1.0 avoids chunked transfer encoding).
+/// Only read-only GET requests are ever issued.
+#[cfg(unix)]
+fn docker_api_get(socket: &Path, path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    write!(stream, "GET {path} HTTP/1.0\r\nHost: docker\r\nAccept: application/json\r\n\r\n")?;
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    let response = String::from_utf8_lossy(&buf);
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("Malformed HTTP response from Docker socket")?;
+    let status_line = head.lines().next().unwrap_or("");
+    if status_line.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("Docker API returned '{status_line}'").into());
+    }
+    Ok(body.to_string())
+}
+
+#[cfg(not(unix))]
+fn docker_api_get(_socket: &Path, _path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    Err("Docker socket monitoring is only supported on Unix".into())
+}
+
+#[derive(Debug, Clone)]
+pub struct VmInfo {
+    pub name: String,
+    /// libvirt state: running, paused, pmsuspended, shutoff, crashed, ...
+    pub state: String,
+    pub vcpus: u32,
+    pub mem_kib: u64,
+}
+
+impl VmInfo {
+    pub fn is_paused(&self) -> bool {
+        matches!(self.state.as_str(), "paused" | "pmsuspended")
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.state == "running" || self.is_paused()
+    }
+
+    pub fn short_state(&self) -> &'static str {
+        match self.state.as_str() {
+            "running" => "Up",
+            "paused" | "pmsuspended" => "Paused",
+            "crashed" => "Crash",
+            _ => "Off",
+        }
+    }
+}
+
+fn to_kib(value: u64, unit: &str) -> u64 {
+    match unit.to_lowercase().as_str() {
+        "b" | "bytes" => value / 1024,
+        "mib" | "m" => value * 1024,
+        "gib" | "g" => value * 1024 * 1024,
+        "tib" | "t" => value * 1024 * 1024 * 1024,
+        _ => value, // KiB is the libvirt default
+    }
+}
+
+pub fn format_vm_memory(mem_kib: u64) -> String {
+    let gib = mem_kib as f64 / 1_048_576.0;
+    if gib >= 1.0 || mem_kib == 0 {
+        format!("{:.0}G", gib.round())
+    } else {
+        format!("{:.0}M", mem_kib as f64 / 1024.0)
+    }
+}
+
+/// Read defined VMs from libvirt domain XMLs (`/etc/libvirt/qemu/*.xml`) and their live state
+/// from libvirt's runtime status files (`/var/run/libvirt/qemu/<name>.xml` / `.pid`).
+/// Returns `None` when the libvirt config directory is not available.
+pub fn collect_vms(config_dir: &Path, run_dir: &Path) -> Option<Vec<VmInfo>> {
+    let entries = fs::read_dir(config_dir).ok()?;
+    let name_re = Regex::new(r"<name>\s*([^<]+?)\s*</name>").ok()?;
+    let mem_re = Regex::new(r#"<memory(?:\s+unit=['"](\w+)['"])?\s*>\s*(\d+)\s*</memory>"#).ok()?;
+    let vcpu_re = Regex::new(r"<vcpu[^>]*>\s*(\d+)\s*</vcpu>").ok()?;
+    let state_re = Regex::new(r#"<domstatus[^>]*\bstate=['"](\w+)['"]"#).ok()?;
+
+    let mut vms = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("xml") {
+            continue;
+        }
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = name_re
+            .captures(&xml)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let mem_kib = mem_re
+            .captures(&xml)
+            .and_then(|c| {
+                let value = c.get(2)?.as_str().parse::<u64>().ok()?;
+                let unit = c.get(1).map(|m| m.as_str()).unwrap_or("KiB");
+                Some(to_kib(value, unit))
+            })
+            .unwrap_or(0);
+        let vcpus = vcpu_re
+            .captures(&xml)
+            .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let state = match fs::read_to_string(run_dir.join(format!("{name}.xml"))) {
+            Ok(status_xml) => state_re
+                .captures(&status_xml)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_lowercase())
+                .unwrap_or_else(|| "running".to_string()),
+            Err(_) if run_dir.join(format!("{name}.pid")).exists() => "running".to_string(),
+            Err(_) => "shutoff".to_string(),
+        };
+
+        vms.push(VmInfo {
+            name,
+            state,
+            vcpus,
+            mem_kib,
+        });
+    }
+    Some(vms)
+}
+
+/// Slot order: pinned VMs in the user's order; with nothing pinned, running/paused VMs first, then A-Z.
+pub fn build_vm_slots(vms: &[VmInfo], pinned: &[String]) -> Vec<String> {
+    let mut slots: Vec<String> = Vec::new();
+    if pinned.is_empty() {
+        let mut sorted: Vec<&VmInfo> = vms.iter().collect();
+        sorted.sort_by_key(|v| (!v.is_active(), v.name.to_lowercase()));
+        slots.extend(sorted.iter().map(|v| format_slot(&v.name, v.short_state())));
+    } else {
+        for p in pinned {
+            match vms.iter().find(|v| v.name.eq_ignore_ascii_case(p)) {
+                Some(v) => slots.push(format_slot(&v.name, v.short_state())),
+                None => slots.push(format_slot(p, "Missing")),
+            }
+        }
+    }
+    slots.truncate(MAX_WATCH_SLOTS);
+    slots
 }
 
 fn add_sensor(
@@ -1797,6 +2280,90 @@ mod tests {
         assert_eq!(devs[1].name, "br0");
         assert_eq!(devs[1].rx_bytes, 1044439050);
         assert_eq!(devs[1].tx_bytes, 827299042);
+    }
+
+    #[test]
+    fn test_docker_parse_and_slots() {
+        let json = r#"[
+          {"Names":["/plex"],"State":"running","Status":"Up 3 hours (healthy)"},
+          {"Names":["/sonarr"],"State":"running","Status":"Up 2 hours (unhealthy)"},
+          {"Names":["/radarr"],"State":"exited","Status":"Exited (1) 5 minutes ago"},
+          {"Names":["/tdarr"],"State":"exited","Status":"Exited (137) 2 days ago"},
+          {"Names":["/averyveryverylongname"],"State":"running","Status":"Up 1 hour"}
+        ]"#;
+        let containers = parse_docker_containers(json);
+        assert_eq!(containers.len(), 5);
+        assert_eq!(containers.iter().filter(|c| c.is_problem()).count(), 2);
+        assert_eq!(containers.iter().filter(|c| c.is_running()).count(), 3);
+
+        // Nothing pinned: problems first, then running A-Z (stopped tdarr omitted)
+        let auto = build_docker_slots(&containers, &[]);
+        assert_eq!(
+            auto,
+            vec![
+                "radarr: Crash",
+                "sonarr: Issue",
+                "averyvery\u{2026}: Up",
+                "plex: Up",
+            ]
+        );
+
+        // Pinned: unpinned problems still surface first, then pins in user order
+        let pinned = build_docker_slots(
+            &containers,
+            &["tdarr".to_string(), "plex".to_string(), "gone".to_string()],
+        );
+        assert_eq!(
+            pinned,
+            vec![
+                "radarr: Crash",
+                "sonarr: Issue",
+                "tdarr: Off",
+                "plex: Up",
+                "gone: Missing",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_collect_vms_from_libvirt_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = root.path().join("qemu");
+        let run = root.path().join("run");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&run).unwrap();
+
+        fs::write(
+            cfg.join("HomeAssistant.xml"),
+            "<domain type='kvm'>\n  <name>HomeAssistant</name>\n  <memory unit='KiB'>4194304</memory>\n  <vcpu placement='static'>2</vcpu>\n</domain>",
+        )
+        .unwrap();
+        fs::write(
+            cfg.join("Windows 11.xml"),
+            "<domain type='kvm'>\n  <name>Windows 11</name>\n  <memory unit='GiB'>16</memory>\n  <vcpu>8</vcpu>\n</domain>",
+        )
+        .unwrap();
+        fs::write(
+            run.join("HomeAssistant.xml"),
+            "<domstatus state='running' reason='booted' pid='1234'>\n</domstatus>",
+        )
+        .unwrap();
+
+        let vms = collect_vms(&cfg, &run).unwrap();
+        assert_eq!(vms.len(), 2);
+        let ha = vms.iter().find(|v| v.name == "HomeAssistant").unwrap();
+        assert_eq!(ha.state, "running");
+        assert_eq!(ha.vcpus, 2);
+        assert_eq!(ha.mem_kib, 4_194_304);
+        let win = vms.iter().find(|v| v.name == "Windows 11").unwrap();
+        assert_eq!(win.state, "shutoff");
+        assert_eq!(win.mem_kib, 16 * 1024 * 1024);
+
+        let slots = build_vm_slots(&vms, &[]);
+        assert_eq!(slots, vec!["HomeAssis\u{2026}: Up", "Windows 11: Off"]);
+        assert_eq!(format_vm_memory(ha.mem_kib), "4G");
+
+        assert!(collect_vms(&root.path().join("missing"), &run).is_none());
     }
 
     #[test]

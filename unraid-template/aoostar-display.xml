@@ -46,6 +46,21 @@
       <Mode>ro</Mode>
     </Volume>
     <Volume>
+      <HostDir>/var/run/docker.sock</HostDir>
+      <ContainerDir>/var/run/docker.sock</ContainerDir>
+      <Mode>ro</Mode>
+    </Volume>
+    <Volume>
+      <HostDir>/etc/libvirt/qemu</HostDir>
+      <ContainerDir>/etc/libvirt/qemu</ContainerDir>
+      <Mode>ro</Mode>
+    </Volume>
+    <Volume>
+      <HostDir>/var/run/libvirt/qemu</HostDir>
+      <ContainerDir>/var/run/libvirt/qemu</ContainerDir>
+      <Mode>ro</Mode>
+    </Volume>
+    <Volume>
       <HostDir>/etc/localtime</HostDir>
       <ContainerDir>/etc/localtime</ContainerDir>
       <Mode>ro</Mode>
@@ -136,6 +151,9 @@
   <Config Name="Appdata Config Directory" Target="/config" Default="/mnt/user/appdata/aoostar-display" Mode="rw" Description="Persistent configuration directory for settings.json, monitor.json, custom panels, and sensor mapping." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/aoostar-display</Config>
   <Config Name="WebUI Port" Target="8744" Default="8744" Mode="tcp" Description="Embedded WebUI port for live LCD preview, power control, and display configuration." Type="Port" Display="always" Required="false" Mask="false">8744</Config>
   <Config Name="Unraid State Directory" Target="/var/local/emhttp" Default="/var/local/emhttp" Mode="ro" Description="Read-only access to Unraid system state (disks.ini and var.ini) for native array drive temperatures, capacity, spindown detection, and timezone." Type="Path" Display="always" Required="false" Mask="false">/var/local/emhttp</Config>
+  <Config Name="Docker Socket (Panel 4)" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Read-only access to Docker socket for Panel 4 (container summary and watchlist)." Type="Path" Display="always" Required="false" Mask="false">/var/run/docker.sock</Config>
+  <Config Name="Libvirt VM Configs (Panel 5)" Target="/etc/libvirt/qemu" Default="/etc/libvirt/qemu" Mode="ro" Description="Read-only access to libvirt VM definitions for Panel 5 (optional)." Type="Path" Display="advanced" Required="false" Mask="false">/etc/libvirt/qemu</Config>
+  <Config Name="Libvirt VM Runtime State (Panel 5)" Target="/var/run/libvirt/qemu" Default="/var/run/libvirt/qemu" Mode="ro" Description="Read-only access to live VM runtime state for Panel 5 (optional)." Type="Path" Display="advanced" Required="false" Mask="false">/var/run/libvirt/qemu</Config>
   <Config Name="Serial Device Path" Target="DEVICE" Default="/dev/ttyACM0" Description="Serial device path for the front LCD display UART (e.g. /dev/ttyACM0)." Type="Variable" Display="always" Required="true" Mask="false">/dev/ttyACM0</Config>
   <Config Name="Serial Device Passthrough" Target="/dev/ttyACM0" Default="/dev/ttyACM0" Description="Passthrough for the LCD USB UART device." Type="Device" Display="always" Required="true" Mask="false">/dev/ttyACM0</Config>
   <Config Name="Panel Rotation Interval (seconds)" Target="SWITCH_TIME" Default="30" Description="Number of seconds each panel is displayed before rotating to the next panel." Type="Variable" Display="always" Required="false" Mask="false">30</Config>

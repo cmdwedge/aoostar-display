@@ -640,6 +640,10 @@ pub struct Settings {
     pub sensors: SensorsSettings,
     #[serde(default)]
     pub power: PowerSettings,
+    #[serde(default)]
+    pub docker: DockerSettings,
+    #[serde(default)]
+    pub vms: VmSettings,
 }
 
 impl Default for Settings {
@@ -649,8 +653,24 @@ impl Default for Settings {
             network: NetworkSettings::default(),
             sensors: SensorsSettings::default(),
             power: PowerSettings::default(),
+            docker: DockerSettings::default(),
+            vms: VmSettings::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerSettings {
+    #[serde(default)]
+    pub pinned_containers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmSettings {
+    #[serde(default)]
+    pub pinned_vms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -756,7 +776,7 @@ fn default_web_port() -> u16 { 8744 }
 fn default_switch_time() -> u32 { 30 }
 fn default_refresh_interval() -> u32 { 1 }
 fn default_temp_unit() -> String { "C".to_string() }
-fn default_active_panels() -> Vec<u32> { vec![1, 2, 3] }
+fn default_active_panels() -> Vec<u32> { vec![1, 2, 3, 4] }
 fn default_interface() -> String { "auto".to_string() }
 fn default_sensor_refresh() -> u16 { 2 }
 fn default_disk_refresh() -> u16 { 60 }

@@ -7,7 +7,8 @@
     "activePanels": [
       1,
       2,
-      3
+      3,
+      4
     ]
   },
   "network": {
@@ -27,5 +28,11 @@
     "wakeOnDiskActivity": true,
     "wakeOnNetworkActivity": false,
     "networkWakeThresholdBytes": 5242880
+  },
+  "docker": {
+    "pinnedContainers": []
+  },
+  "vms": {
+    "pinnedVms": []
   }
 }

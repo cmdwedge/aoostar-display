@@ -335,6 +335,45 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       border-radius: 10px;
       font-weight: 600;
     }
+    .watchlist-box {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 8px;
+      max-height: 220px;
+      overflow-y: auto;
+      padding: 2px;
+    }
+    .watchlist-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #101520;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      cursor: pointer;
+      font-size: 13px;
+      overflow: hidden;
+    }
+    .watchlist-item span {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .watchlist-item input {
+      accent-color: var(--cyan);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .watchlist-empty {
+      font-size: 13px;
+      color: var(--text-muted);
+      background: #101520;
+      border: 1px dashed var(--card-border);
+      border-radius: 8px;
+      padding: 14px;
+      line-height: 1.5;
+    }
 
     /* Floating Save Bar */
     .save-bar {
@@ -428,6 +467,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <div class="stat-chip"><span class="lbl">Net Download</span><span class="val" id="stat-down">--</span></div>
         <div class="stat-chip"><span class="lbl">Array Used</span><span class="val" id="stat-array">--</span></div>
         <div class="stat-chip"><span class="lbl">Disks Status</span><span class="val" id="stat-standby">--</span></div>
+        <div class="stat-chip"><span class="lbl">Docker</span><span class="val" id="stat-docker">--</span></div>
+        <div class="stat-chip"><span class="lbl">VMs</span><span class="val" id="stat-vms">--</span></div>
       </div>
     </div>
 
@@ -453,6 +494,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
               <label class="checkbox-item">
                 <input type="checkbox" id="panel-3" value="3">
                 <div><strong>Panel 3</strong>: Storage Capacities (Array Summary, SSD/HDD Usage)</div>
+              </label>
+              <label class="checkbox-item">
+                <input type="checkbox" id="panel-4" value="4">
+                <div><strong>Panel 4</strong>: Docker Overview (Summary + 8 Watchlist Slots)</div>
+              </label>
+              <label class="checkbox-item">
+                <input type="checkbox" id="panel-5" value="5">
+                <div><strong>Panel 5</strong>: Virtual Machines (Summary + 8 VM Slots)</div>
               </label>
             </div>
           </div>
@@ -561,6 +610,27 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- Watchlists Card Grid (Panels 4 & 5) -->
+      <div class="grid" style="margin-top:24px;">
+        <div class="card">
+          <div class="card-title" style="justify-content:space-between;">
+            <span>Docker Watchlist (Panel 4)</span>
+            <span class="active-iface-tag" id="docker-pin-count">0 / 8 pinned</span>
+          </div>
+          <p class="hint">Pin up to 8 containers for the front LCD. Leave empty to show running containers A&ndash;Z. Any crashed or unhealthy container always surfaces automatically.</p>
+          <div id="docker-watchlist" class="watchlist-empty">Waiting for Docker socket (mount <code>/var/run/docker.sock:ro</code>)...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="justify-content:space-between;">
+            <span>VM Watchlist (Panel 5)</span>
+            <span class="active-iface-tag" id="vm-pin-count">0 / 8 pinned</span>
+          </div>
+          <p class="hint">Pin up to 8 virtual machines for the front LCD. Leave empty to show running/paused VMs first, then A&ndash;Z.</p>
+          <div id="vm-watchlist" class="watchlist-empty">Waiting for libvirt VM dirs (mount <code>/etc/libvirt/qemu:ro</code> and <code>/var/run/libvirt/qemu:ro</code>)...</div>
+        </div>
+      </div>
+
       <!-- Save Bar -->
       <div class="save-bar">
         <div>
@@ -578,6 +648,53 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
   <script>
     let currentSettings = {};
     let knownInterfaces = new Set(['br0', 'bond0', 'eth0', 'eth1']);
+    let lastDockerListKey = null;
+    let lastVmListKey = null;
+    let pinnedContainers = [];
+    let pinnedVms = [];
+
+    function renderWatchlist(containerId, countId, allNames, pinnedArr, onChange, emptyMsg) {
+      const box = document.getElementById(containerId);
+      const countEl = document.getElementById(countId);
+      countEl.textContent = pinnedArr.length + ' / 8 pinned';
+
+      if (!allNames || allNames.length === 0) {
+        box.className = 'watchlist-empty';
+        box.textContent = emptyMsg;
+        return;
+      }
+
+      box.className = 'watchlist-box';
+      box.innerHTML = '';
+      allNames.forEach((name) => {
+        const label = document.createElement('label');
+        label.className = 'watchlist-item';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.value = name;
+        cb.checked = pinnedArr.includes(name);
+        cb.onchange = () => {
+          if (cb.checked) {
+            if (pinnedArr.length >= 8) {
+              cb.checked = false;
+              return;
+            }
+            if (!pinnedArr.includes(name)) pinnedArr.push(name);
+          } else {
+            const idx = pinnedArr.indexOf(name);
+            if (idx !== -1) pinnedArr.splice(idx, 1);
+          }
+          countEl.textContent = pinnedArr.length + ' / 8 pinned';
+          if (onChange) onChange();
+        };
+        const span = document.createElement('span');
+        span.textContent = name;
+        span.title = name;
+        label.appendChild(cb);
+        label.appendChild(span);
+        box.appendChild(label);
+      });
+    }
 
     function syncInterfaceDropdown(sensors) {
       const select = document.getElementById('net-iface-select');
@@ -667,6 +784,47 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
             document.getElementById('stat-standby').textContent = active + '/' + total + ' Active';
             document.getElementById('stat-standby').style.color = '#00e5ff';
           }
+
+          const dockerEl = document.getElementById('stat-docker');
+          dockerEl.textContent = s.docker_summary || 'N/A';
+          const dockerProbs = parseInt(s.docker_problems || '0', 10);
+          dockerEl.style.color = dockerProbs > 0 ? '#f85149' : '#00e5ff';
+
+          document.getElementById('stat-vms').textContent = s.vm_summary || 'N/A';
+
+          const dockerListRaw = s.docker_all_containers || '';
+          const dockerKey = (s.docker_available || '') + ':' + dockerListRaw + ':' + pinnedContainers.join('|');
+          if (dockerKey !== lastDockerListKey) {
+            lastDockerListKey = dockerKey;
+            const list = dockerListRaw ? dockerListRaw.split('|').filter(Boolean) : [];
+            renderWatchlist(
+              'docker-watchlist',
+              'docker-pin-count',
+              list,
+              pinnedContainers,
+              null,
+              s.docker_available === 'true'
+                ? 'No Docker containers found.'
+                : 'Docker socket not mounted. Add -v /var/run/docker.sock:/var/run/docker.sock:ro to enable Panel 4.'
+            );
+          }
+
+          const vmListRaw = s.vm_all_vms || '';
+          const vmKey = (s.vm_available || '') + ':' + vmListRaw + ':' + pinnedVms.join('|');
+          if (vmKey !== lastVmListKey) {
+            lastVmListKey = vmKey;
+            const list = vmListRaw ? vmListRaw.split('|').filter(Boolean) : [];
+            renderWatchlist(
+              'vm-watchlist',
+              'vm-pin-count',
+              list,
+              pinnedVms,
+              null,
+              s.vm_available === 'true'
+                ? 'No virtual machines configured.'
+                : 'Libvirt dirs not mounted. Add -v /etc/libvirt/qemu:/etc/libvirt/qemu:ro -v /var/run/libvirt/qemu:/var/run/libvirt/qemu:ro to enable Panel 5.'
+            );
+          }
         }
       } catch (e) {
         console.error("Status load failed", e);
@@ -698,10 +856,23 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           document.getElementById('net-iface-select').value = savedIface;
         }
 
-        const activePanels = g.activePanels || [1, 2, 3];
+        const activePanels = g.activePanels || [1, 2, 3, 4];
         document.getElementById('panel-1').checked = activePanels.includes(1);
         document.getElementById('panel-2').checked = activePanels.includes(2);
         document.getElementById('panel-3').checked = activePanels.includes(3);
+        document.getElementById('panel-4').checked = activePanels.includes(4);
+        document.getElementById('panel-5').checked = activePanels.includes(5);
+
+        pinnedContainers = Array.isArray(currentSettings.docker?.pinnedContainers)
+          ? currentSettings.docker.pinnedContainers.slice(0, 8)
+          : [];
+        pinnedVms = Array.isArray(currentSettings.vms?.pinnedVms)
+          ? currentSettings.vms.pinnedVms.slice(0, 8)
+          : [];
+        lastDockerListKey = null;
+        lastVmListKey = null;
+        document.getElementById('docker-pin-count').textContent = pinnedContainers.length + ' / 8 pinned';
+        document.getElementById('vm-pin-count').textContent = pinnedVms.length + ' / 8 pinned';
 
         document.getElementById('sleep-schedule').checked = !!p.sleepScheduleEnabled;
         document.getElementById('sleep-start').value = p.sleepStartTime || '23:00';
@@ -724,6 +895,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (document.getElementById('panel-1').checked) activePanels.push(1);
       if (document.getElementById('panel-2').checked) activePanels.push(2);
       if (document.getElementById('panel-3').checked) activePanels.push(3);
+      if (document.getElementById('panel-4').checked) activePanels.push(4);
+      if (document.getElementById('panel-5').checked) activePanels.push(5);
       if (activePanels.length === 0) activePanels.push(1);
 
       const payload = {
@@ -753,6 +926,12 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           sensorRefreshSeconds: 2,
           diskRefreshSeconds: 60,
           enableSmart: false
+        },
+        docker: {
+          pinnedContainers: pinnedContainers.slice(0, 8)
+        },
+        vms: {
+          pinnedVms: pinnedVms.slice(0, 8)
         }
       };
 
