@@ -75,13 +75,18 @@ pub fn start_web_server(config: WebServerConfig) {
 
             match (request.method(), path) {
                 (&tiny_http::Method::Get, "/") => {
-                    let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+                    let header =
+                        Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+                            .unwrap();
                     let response = Response::from_string(INDEX_HTML).with_header(header);
                     let _ = request.respond(response);
                 }
                 (&tiny_http::Method::Get, "/api/logo.png") => {
-                    let header = Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap();
-                    let cache = Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=86400"[..]).unwrap();
+                    let header =
+                        Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap();
+                    let cache =
+                        Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=86400"[..])
+                            .unwrap();
                     let response = Response::from_data(AOOSTAR_LOGO_PNG.to_vec())
                         .with_header(header)
                         .with_header(cache);
@@ -94,8 +99,13 @@ pub fn start_web_server(config: WebServerConfig) {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     if let Some(bytes) = frame {
-                        let header_type = Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap();
-                        let header_cache = Header::from_bytes(&b"Cache-Control"[..], &b"no-cache, no-store, must-revalidate"[..]).unwrap();
+                        let header_type =
+                            Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap();
+                        let header_cache = Header::from_bytes(
+                            &b"Cache-Control"[..],
+                            &b"no-cache, no-store, must-revalidate"[..],
+                        )
+                        .unwrap();
                         let response = Response::from_data(bytes)
                             .with_header(header_type)
                             .with_header(header_cache);
@@ -130,14 +140,17 @@ pub fn start_web_server(config: WebServerConfig) {
                         "sensors": sensors,
                     });
 
-                    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-                    let response = Response::from_string(status_obj.to_string()).with_header(header);
+                    let header =
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                    let response =
+                        Response::from_string(status_obj.to_string()).with_header(header);
                     let _ = request.respond(response);
                 }
                 (&tiny_http::Method::Get, "/api/settings") => {
                     let settings_json = fs::read_to_string(&config.settings_path)
                         .unwrap_or_else(|_| "{}".to_string());
-                    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                    let header =
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                     let response = Response::from_string(settings_json).with_header(header);
                     let _ = request.respond(response);
                 }
@@ -145,8 +158,9 @@ pub fn start_web_server(config: WebServerConfig) {
                     let body = match read_bounded_body(&mut request) {
                         Ok(b) => b,
                         Err(e) => {
-                            let response = Response::from_string(format!("Error reading body: {e}"))
-                                .with_status_code(StatusCode(400));
+                            let response =
+                                Response::from_string(format!("Error reading body: {e}"))
+                                    .with_status_code(StatusCode(400));
                             let _ = request.respond(response);
                             continue;
                         }
@@ -155,15 +169,27 @@ pub fn start_web_server(config: WebServerConfig) {
                     match serde_json::from_str::<Settings>(&body) {
                         Ok(new_settings) => {
                             if let Ok(pretty_json) = serde_json::to_string_pretty(&new_settings) {
-                                if let Err(e) = write_file_atomic(&config.settings_path, pretty_json.as_bytes()) {
-                                    let response = Response::from_string(format!("Failed to write settings: {e}"))
-                                        .with_status_code(StatusCode(500));
+                                if let Err(e) =
+                                    write_file_atomic(&config.settings_path, pretty_json.as_bytes())
+                                {
+                                    let response = Response::from_string(format!(
+                                        "Failed to write settings: {e}"
+                                    ))
+                                    .with_status_code(StatusCode(500));
                                     let _ = request.respond(response);
                                     continue;
                                 }
-                                info!("WebUI: Updated settings saved to {:?}", config.settings_path);
-                                let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-                                let response = Response::from_string(r#"{"success":true}"#).with_header(header);
+                                info!(
+                                    "WebUI: Updated settings saved to {:?}",
+                                    config.settings_path
+                                );
+                                let header = Header::from_bytes(
+                                    &b"Content-Type"[..],
+                                    &b"application/json"[..],
+                                )
+                                .unwrap();
+                                let response = Response::from_string(r#"{"success":true}"#)
+                                    .with_header(header);
                                 let _ = request.respond(response);
                             } else {
                                 let response = Response::from_string("Error serializing settings")
@@ -183,17 +209,21 @@ pub fn start_web_server(config: WebServerConfig) {
                     let body = match read_bounded_body(&mut request) {
                         Ok(b) => b,
                         Err(e) => {
-                            let response = Response::from_string(format!("Error reading body: {e}"))
-                                .with_status_code(StatusCode(400));
+                            let response =
+                                Response::from_string(format!("Error reading body: {e}"))
+                                    .with_status_code(StatusCode(400));
                             let _ = request.respond(response);
                             continue;
                         }
                     };
-                    let val: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                    let val: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
                     let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("auto");
                     if !matches!(action, "on" | "off" | "auto") {
-                        let response = Response::from_string("Invalid power action (expected on, off, or auto)")
-                            .with_status_code(StatusCode(400));
+                        let response = Response::from_string(
+                            "Invalid power action (expected on, off, or auto)",
+                        )
+                        .with_status_code(StatusCode(400));
                         let _ = request.respond(response);
                         continue;
                     }
@@ -201,19 +231,22 @@ pub fn start_web_server(config: WebServerConfig) {
                     let _ = write_file_atomic(Path::new("/tmp/screen_power"), action.as_bytes());
                     info!("WebUI: Set screen power to '{}'", action);
 
-                    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                    let header =
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                     let response = Response::from_string(r#"{"success":true}"#).with_header(header);
                     let _ = request.respond(response);
                 }
                 (&tiny_http::Method::Post, "/api/panel/switch") => {
                     config.switch_panel_signal.store(true, Ordering::Relaxed);
                     info!("WebUI: Triggered next panel switch");
-                    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                    let header =
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                     let response = Response::from_string(r#"{"success":true}"#).with_header(header);
                     let _ = request.respond(response);
                 }
                 _ => {
-                    let response = Response::from_string("Not Found").with_status_code(StatusCode(404));
+                    let response =
+                        Response::from_string("Not Found").with_status_code(StatusCode(404));
                     let _ = request.respond(response);
                 }
             }

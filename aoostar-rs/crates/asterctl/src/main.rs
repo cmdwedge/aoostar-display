@@ -329,11 +329,13 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             .get_next_active_panel_with_id()
             .ok_or(anyhow!("No active panel"))?;
 
-        info!("Switching panel {}: {}", current_panel_id, panel.friendly_name());
+        info!(
+            "Switching panel {}: {}",
+            current_panel_id,
+            panel.friendly_name()
+        );
         {
-            let mut name_lock = active_panel_name
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut name_lock = active_panel_name.lock().unwrap_or_else(|e| e.into_inner());
             *name_lock = format!("Panel {} ({})", current_panel_id, panel.friendly_name());
         }
         let panel_switch_time = Instant::now();
@@ -348,7 +350,10 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                 last_settings_check = Instant::now();
                 if let Ok(m) = fs::metadata(&settings_path).and_then(|m| m.modified()) {
                     if Some(m) != last_settings_mtime {
-                        info!("Settings file {:?} modified on disk, reloading...", settings_path);
+                        info!(
+                            "Settings file {:?} modified on disk, reloading...",
+                            settings_path
+                        );
                         settings = cfg::load_settings(&settings_path);
                         last_settings_mtime = Some(m);
                         if !settings.general.active_panels.is_empty()
@@ -378,9 +383,7 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             }
 
             // Read latest sensor data for rendering and power evaluation
-            let values = sensor_values
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let values = sensor_values.read().unwrap_or_else(|e| e.into_inner());
 
             // 1. Manual power override via /tmp/screen_power
             let manual_override = if let Ok(s) = fs::read_to_string("/tmp/screen_power") {
@@ -396,7 +399,11 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             // 2. Schedule evaluation
             let now_time = chrono::Local::now().time();
             let in_sleep_schedule = settings.power.sleep_schedule_enabled
-                && cfg::is_time_in_range(now_time, &settings.power.sleep_start_time, &settings.power.sleep_end_time);
+                && cfg::is_time_in_range(
+                    now_time,
+                    &settings.power.sleep_start_time,
+                    &settings.power.sleep_end_time,
+                );
 
             // 3. Disk spindown & wakeOnDiskActivity evaluation
             let all_disks_standby = values
@@ -419,12 +426,16 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                 }
             }
 
-            let in_standby_sleep = settings.power.sleep_on_all_disks_standby && latched_standby_sleep;
+            let in_standby_sleep =
+                settings.power.sleep_on_all_disks_standby && latched_standby_sleep;
 
             // 4. Network activity wake evaluation
             let mut network_traffic_active = false;
             if settings.power.wake_on_network_activity {
-                if let Some(bytes_str) = values.get("net_default_bytes_per_sec").or_else(|| values.get("net_throughput_bytes")) {
+                if let Some(bytes_str) = values
+                    .get("net_default_bytes_per_sec")
+                    .or_else(|| values.get("net_throughput_bytes"))
+                {
                     if let Ok(bytes) = bytes_str.parse::<u64>() {
                         if bytes >= settings.power.network_wake_threshold_bytes {
                             network_traffic_active = true;
@@ -523,7 +534,8 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                             .cloned()
                             .unwrap_or_default();
                         render_values.insert(format!("{slot_prefix}[{}]", card_idx * 2), name);
-                        render_values.insert(format!("{slot_prefix}[{}]", card_idx * 2 + 1), detail);
+                        render_values
+                            .insert(format!("{slot_prefix}[{}]", card_idx * 2 + 1), detail);
                     }
                 }
             }
@@ -535,7 +547,9 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                 sleep(refresh - elapsed);
             }
 
-            if panel_switch_time.elapsed() >= switch_time || switch_panel_signal.swap(false, Ordering::Relaxed) {
+            if panel_switch_time.elapsed() >= switch_time
+                || switch_panel_signal.swap(false, Ordering::Relaxed)
+            {
                 break;
             }
 
@@ -565,9 +579,7 @@ fn update_panel(
         Ok(image) => {
             match encode_preview_jpeg(&image) {
                 Ok(bytes) => {
-                    let mut frame_lock = latest_frame
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut frame_lock = latest_frame.lock().unwrap_or_else(|e| e.into_inner());
                     *frame_lock = Some(bytes);
                 }
                 Err(e) => warn!("Failed to encode WebUI preview JPEG: {e}"),

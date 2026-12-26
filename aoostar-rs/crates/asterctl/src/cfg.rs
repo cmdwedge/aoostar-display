@@ -778,13 +778,27 @@ impl Default for PowerSettings {
     }
 }
 
-fn default_web_port() -> u16 { 8744 }
-fn default_switch_time() -> u32 { 30 }
-fn default_refresh_interval() -> u32 { 1 }
-fn default_temp_unit() -> String { "C".to_string() }
-fn default_date_format() -> String { "DD/MM".to_string() }
-fn default_time_format() -> String { "24h".to_string() }
-fn default_active_panels() -> Vec<u32> { vec![1, 2, 3, 4] }
+fn default_web_port() -> u16 {
+    8744
+}
+fn default_switch_time() -> u32 {
+    30
+}
+fn default_refresh_interval() -> u32 {
+    1
+}
+fn default_temp_unit() -> String {
+    "C".to_string()
+}
+fn default_date_format() -> String {
+    "DD/MM".to_string()
+}
+fn default_time_format() -> String {
+    "24h".to_string()
+}
+fn default_active_panels() -> Vec<u32> {
+    vec![1, 2, 3, 4]
+}
 
 /// Format the current local date and time for Panel 1 using the global settings dropdowns.
 pub fn format_display_datetime(
@@ -809,19 +823,38 @@ pub fn format_display_datetime(
 
     format!("{date_part}  {time_part}")
 }
-fn default_interface() -> String { "auto".to_string() }
-fn default_sensor_refresh() -> u16 { 2 }
-fn default_disk_refresh() -> u16 { 60 }
-fn default_sleep_start() -> String { "23:00".to_string() }
-fn default_sleep_end() -> String { "07:00".to_string() }
-fn default_standby_delay() -> u64 { 300 }
-fn default_true() -> bool { true }
-fn default_network_wake_threshold() -> u64 { 5_242_880 }
+fn default_interface() -> String {
+    "auto".to_string()
+}
+fn default_sensor_refresh() -> u16 {
+    2
+}
+fn default_disk_refresh() -> u16 {
+    60
+}
+fn default_sleep_start() -> String {
+    "23:00".to_string()
+}
+fn default_sleep_end() -> String {
+    "07:00".to_string()
+}
+fn default_standby_delay() -> u64 {
+    300
+}
+fn default_true() -> bool {
+    true
+}
+fn default_network_wake_threshold() -> u64 {
+    5_242_880
+}
 
 pub fn load_settings<P: AsRef<Path>>(path: P) -> Settings {
     let path = path.as_ref();
     if !path.is_file() {
-        info!("Settings file {:?} not found, using default configuration", path);
+        info!(
+            "Settings file {:?} not found, using default configuration",
+            path
+        );
         return Settings::default();
     }
     match fs::File::open(path) {
@@ -833,13 +866,19 @@ pub fn load_settings<P: AsRef<Path>>(path: P) -> Settings {
                     settings
                 }
                 Err(e) => {
-                    warn!("Failed to parse settings file {:?}: {e}. Using defaults.", path);
+                    warn!(
+                        "Failed to parse settings file {:?}: {e}. Using defaults.",
+                        path
+                    );
                     Settings::default()
                 }
             }
         }
         Err(e) => {
-            warn!("Failed to open settings file {:?}: {e}. Using defaults.", path);
+            warn!(
+                "Failed to open settings file {:?}: {e}. Using defaults.",
+                path
+            );
             Settings::default()
         }
     }
@@ -922,12 +961,25 @@ mod tests {
     #[test]
     fn test_format_display_datetime() {
         use chrono::TimeZone;
-        let dt = chrono::Local.with_ymd_and_hms(2026, 12, 26, 14, 5, 9).unwrap();
+        let dt = chrono::Local
+            .with_ymd_and_hms(2026, 12, 26, 14, 5, 9)
+            .unwrap();
         assert_eq!(format_display_datetime(&dt, "DD/MM", "24h"), "26/12  14:05");
-        assert_eq!(format_display_datetime(&dt, "MM/DD/YY", "24h"), "12/26/26  14:05");
-        assert_eq!(format_display_datetime(&dt, "DD/MM/YY", "12h"), "26/12/26  2:05 PM");
-        assert_eq!(format_display_datetime(&dt, "YYYY-MM-DD", "24h_sec"), "2026-12-26  14:05:09");
-        assert_eq!(format_display_datetime(&dt, "DD MMM", "24h"), "26 Dec  14:05");
+        assert_eq!(
+            format_display_datetime(&dt, "MM/DD/YY", "24h"),
+            "12/26/26  14:05"
+        );
+        assert_eq!(
+            format_display_datetime(&dt, "DD/MM/YY", "12h"),
+            "26/12/26  2:05 PM"
+        );
+        assert_eq!(
+            format_display_datetime(&dt, "YYYY-MM-DD", "24h_sec"),
+            "2026-12-26  14:05:09"
+        );
+        assert_eq!(
+            format_display_datetime(&dt, "DD MMM", "24h"),
+            "26 Dec  14:05"
+        );
     }
 }
-
