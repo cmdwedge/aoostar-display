@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2025 Markus Zehnder
+// SPDX-FileCopyrightText: Copyright (c) 2026 cmdwedge (container and WebUI integration)
 
 #![forbid(non_ascii_idents)]
 #![deny(unsafe_code)]
@@ -279,9 +280,13 @@ fn run_sensor_panel<B: Into<PathBuf>>(
     let mut last_settings_mtime = fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
     let mut last_settings_check = Instant::now();
 
-    if !settings.general.active_panels.is_empty() {
-        cfg.active_panels = settings.general.active_panels.clone();
-    }
+    // an empty list in settings.json keeps the panels of the panel configuration
+    let active_panels = if settings.general.active_panels.is_empty() {
+        cfg.active_panels.clone()
+    } else {
+        settings.general.active_panels.clone()
+    };
+    cfg.set_active_panels(&active_panels);
 
     let latest_frame: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let active_panel_name = Arc::new(Mutex::new(String::new()));
@@ -297,6 +302,8 @@ fn run_sensor_panel<B: Into<PathBuf>>(
     web::start_web_server(web::WebServerConfig {
         port: web_port,
         settings_path: settings_path.clone(),
+        password: std::env::var("WEB_PASSWORD").ok().filter(|p| !p.is_empty()),
+        panel_count: cfg.panels.len(),
         latest_frame: latest_frame.clone(),
         active_panel_name: active_panel_name.clone(),
         switch_panel_signal: switch_panel_signal.clone(),
@@ -308,12 +315,12 @@ fn run_sensor_panel<B: Into<PathBuf>>(
     let mut latched_standby_sleep = false;
     let mut all_standby_start: Option<Instant> = None;
 
+    let mut settings_reloaded = false;
+
     // panel switching loop
     loop {
-        if !settings.general.active_panels.is_empty()
-            && cfg.active_panels != settings.general.active_panels
-        {
-            cfg.active_panels = settings.general.active_panels.clone();
+        if std::mem::take(&mut settings_reloaded) && !settings.general.active_panels.is_empty() {
+            cfg.set_active_panels(&settings.general.active_panels);
         }
 
         let default_refresh = Duration::from_millis((cfg.setup.refresh * 1000f32) as u64);
@@ -348,26 +355,41 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             // Check if settings.json changed on disk (every 2 seconds for fast live reload)
             if last_settings_check.elapsed() >= Duration::from_secs(2) {
                 last_settings_check = Instant::now();
-                if let Ok(m) = fs::metadata(&settings_path).and_then(|m| m.modified()) {
-                    if Some(m) != last_settings_mtime {
-                        info!(
-                            "Settings file {:?} modified on disk, reloading...",
-                            settings_path
-                        );
-                        settings = cfg::load_settings(&settings_path);
-                        last_settings_mtime = Some(m);
-                        if !settings.general.active_panels.is_empty()
-                            && !settings.general.active_panels.contains(&current_panel_id)
-                        {
-                            // Current panel was disabled; switch immediately
-                            break;
+                if let Ok(m) = fs::metadata(&settings_path).and_then(|m| m.modified())
+                    && Some(m) != last_settings_mtime
+                {
+                    info!(
+                        "Settings file {:?} modified on disk, reloading...",
+                        settings_path
+                    );
+                    last_settings_mtime = Some(m);
+                    match cfg::read_settings(&settings_path) {
+                        Ok(new_settings) => {
+                            settings = new_settings;
+                            settings_reloaded = true;
+                            let active_panels = &settings.general.active_panels;
+                            if !active_panels.is_empty()
+                                && !active_panels.contains(&current_panel_id)
+                            {
+                                // Current panel was disabled; switch immediately
+                                break;
+                            }
+                        }
+                        // e.g. an editor is still writing the file
+                        Err(e) => {
+                            warn!("Keeping current settings, failed to load {settings_path:?}: {e}")
                         }
                     }
                 }
             }
 
             let refresh = if settings.general.refresh_interval > 0 {
-                Duration::from_secs(settings.general.refresh_interval as u64)
+                Duration::from_secs(
+                    settings
+                        .general
+                        .refresh_interval
+                        .min(cfg::MAX_REFRESH_INTERVAL) as u64,
+                )
             } else {
                 default_refresh
             };
@@ -431,17 +453,14 @@ fn run_sensor_panel<B: Into<PathBuf>>(
 
             // 4. Network activity wake evaluation
             let mut network_traffic_active = false;
-            if settings.power.wake_on_network_activity {
-                if let Some(bytes_str) = values
+            if settings.power.wake_on_network_activity
+                && let Some(bytes_str) = values
                     .get("net_default_bytes_per_sec")
                     .or_else(|| values.get("net_throughput_bytes"))
-                {
-                    if let Ok(bytes) = bytes_str.parse::<u64>() {
-                        if bytes >= settings.power.network_wake_threshold_bytes {
-                            network_traffic_active = true;
-                        }
-                    }
-                }
+                && let Ok(bytes) = bytes_str.parse::<u64>()
+                && bytes >= settings.power.network_wake_threshold_bytes
+            {
+                network_traffic_active = true;
             }
 
             // Power state decision
@@ -539,6 +558,13 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                     }
                 }
             }
+
+            let is_fahrenheit = settings.is_fahrenheit();
+            renderer.set_fahrenheit(is_fahrenheit);
+            render_values.insert(
+                "temperature_unit".to_string(),
+                if is_fahrenheit { "℉" } else { "℃" }.to_string(),
+            );
 
             update_panel(screen, &mut renderer, panel, &render_values, &latest_frame)?;
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2026
+// SPDX-FileCopyrightText: Copyright (c) 2026 cmdwedge
 
 //! Embedded Web Dashboard assets (HTML5, CSS, and vanilla JavaScript).
 //! Completely self-contained with zero external CDN dependencies.
@@ -652,7 +652,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <div class="form-group" style="margin-top:12px;">
             <label class="checkbox-item">
               <input type="checkbox" id="wake-disk" checked>
-              <div><strong>Wake on Disk Activity</strong>: Instantly wake screen when any disk spins up</div>
+              <div><strong>Wake on Disk Activity</strong>: Wake screen when any array drive spins up</div>
             </label>
             <label class="checkbox-item" style="margin-top:8px;">
               <input type="checkbox" id="wake-net">
@@ -716,15 +716,15 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
                 <span class="slider"></span>
               </label>
             </div>
-            <p class="hint">Runs <code>smartctl -n standby</code> on active array drives when Unraid reports <code>*</code>. Never wakes sleeping disks.</p>
+            <p class="hint">Runs <code>smartctl -n standby</code> on active array drives when Unraid reports <code>*</code>. Skips sleeping disks. The disk devices must be passed through to the container, see README.</p>
           </div>
           <div class="form-group">
             <div class="form-row">
               <label for="disk-refresh">Disk Refresh Interval</label>
-              <span id="disk-refresh-val" style="color:var(--cyan); font-weight:700;">60s</span>
+              <span id="disk-refresh-val" style="color:var(--cyan); font-weight:700;">10s</span>
             </div>
-            <input type="range" id="disk-refresh" min="10" max="300" step="10" value="60" oninput="document.getElementById('disk-refresh-val').textContent = this.value + 's'">
-            <p class="hint">Seconds between reading Unraid <code>disks.ini</code> for temps and capacity (applies on restart).</p>
+            <input type="range" id="disk-refresh" min="5" max="300" step="5" value="10" oninput="document.getElementById('disk-refresh-val').textContent = this.value + 's'">
+            <p class="hint">Seconds between reading Unraid <code>disks.ini</code> for temperatures, capacity and standby state.</p>
           </div>
         </div>
 
@@ -786,6 +786,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
   <script>
     let currentSettings = {};
     let knownInterfaces = new Set(['br0', 'bond0', 'eth0', 'eth1']);
+    let settingsLoaded = false;
     let lastDockerListKey = null;
     let lastVmListKey = null;
     let pinnedContainers = [];
@@ -864,7 +865,12 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const countEl = document.getElementById(countId);
       countEl.textContent = pinnedArr.length + ' / 8 pinned';
 
-      if (!allNames || allNames.length === 0) {
+      // Also list pinned names which no longer exist, otherwise they couldn't be unpinned
+      const isKnown = (name) => allNames.some((n) => n.toLowerCase() === name.toLowerCase());
+      const missing = pinnedArr.filter((name) => !isKnown(name));
+      const names = missing.concat(allNames);
+
+      if (names.length === 0) {
         box.className = 'watchlist-empty';
         box.textContent = emptyMsg;
         return;
@@ -872,7 +878,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       box.className = 'watchlist-box';
       box.innerHTML = '';
-      allNames.forEach((name) => {
+      names.forEach((name) => {
         const label = document.createElement('label');
         label.className = 'watchlist-item';
         const cb = document.createElement('input');
@@ -894,7 +900,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           if (onChange) onChange();
         };
         const span = document.createElement('span');
-        span.textContent = name;
+        span.textContent = missing.includes(name) ? name + ' (missing)' : name;
         span.title = name;
         label.appendChild(cb);
         label.appendChild(span);
@@ -1040,7 +1046,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     async function loadSettings() {
       try {
         const res = await fetch('/api/settings');
-        if (!res.ok) return;
+        if (!res.ok) throw new Error(await res.text());
         currentSettings = await res.json();
         
         // Populate form
@@ -1088,8 +1094,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
         const sObj = currentSettings.sensors || {};
         document.getElementById('enable-smart').checked = !!sObj.enableSmart;
-        document.getElementById('disk-refresh').value = sObj.diskRefreshSeconds || 60;
-        document.getElementById('disk-refresh-val').textContent = (sObj.diskRefreshSeconds || 60) + 's';
+        document.getElementById('disk-refresh').value = sObj.diskRefreshSeconds || 10;
+        document.getElementById('disk-refresh-val').textContent = (sObj.diskRefreshSeconds || 10) + 's';
 
         document.getElementById('sleep-schedule').checked = !!p.sleepScheduleEnabled;
         populateTimePicker('sleep-start', p.sleepStartTime || '23:00', pickerIs12h);
@@ -1104,13 +1110,20 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         const wakeMb = Math.max(1, Math.round((p.networkWakeThresholdBytes || 5242880) / 1048576));
         document.getElementById('net-wake-mb').value = wakeMb;
         document.getElementById('net-wake-mb-val').textContent = wakeMb + ' MB/s';
+        settingsLoaded = true;
       } catch (e) {
         console.error("Settings load failed", e);
+        setTimeout(loadSettings, 3000);
       }
     }
 
     async function saveSettings(e) {
       e.preventDefault();
+      if (!settingsLoaded) {
+        // The form still contains default values, which would overwrite the stored settings
+        alert('The current settings have not been loaded yet. Please try again in a few seconds.');
+        return;
+      }
       const activePanels = [];
       if (document.getElementById('panel-1').checked) activePanels.push(1);
       if (document.getElementById('panel-2').checked) activePanels.push(2);
@@ -1163,13 +1176,12 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        if (res.ok) {
-          const toast = document.getElementById('save-toast');
-          toast.style.display = 'inline';
-          setTimeout(() => { toast.style.display = 'none'; }, 4000);
-        }
+        if (!res.ok) throw new Error(await res.text());
+        const toast = document.getElementById('save-toast');
+        toast.style.display = 'inline';
+        setTimeout(() => { toast.style.display = 'none'; }, 4000);
       } catch (err) {
-        alert("Failed to save settings: " + err);
+        alert('Failed to save settings: ' + err.message);
       }
     }
 
