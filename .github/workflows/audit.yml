@@ -1,0 +1,40 @@
+name: Security audit
+
+# Checks the Rust dependencies for known vulnerabilities. The weekly run finds new advisories without any code
+# change: GitHub notifies the owner if it fails.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+  # called by the CI workflow
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: 0.22.1
+      SHA256: c32506f338bdcdaef5a17fb9f33abb6ecf9561324cfd34237fd335f9283a1eab
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        working-directory: ${{ runner.temp }}
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl -sSfL --retry 3 -o audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  audit.tgz" | sha256sum -c -
+          tar -xzf audit.tgz --strip-components=1 "$name/cargo-audit"
+
+      # Fails for vulnerabilities. Unmaintained dependencies are only reported.
+      - name: Audit
+        run: $RUNNER_TEMP/cargo-audit audit --file aoostar-rs/Cargo.lock

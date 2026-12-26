@@ -31,6 +31,10 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
   pool, e.g. `+SSD1`. Unformatted drives only show their size.
 - VM names with special characters like `&` were always shown as stopped.
 - The metrics collector was not restarted after an error.
+- The WebUI was not available without a display. A missing or disconnected display is now shown in the WebUI, and connected
+  again automatically.
+- Changed settings were only applied to the sensors after the current refresh interval of up to 5 minutes.
+- `custom_sensors.sh` was not restarted after an error.
 - An unrelated serial device could be used if the display was not found.
 - WebUI: failed changes were not reported, and removed containers and VMs could not be unpinned.
 
@@ -44,5 +48,5 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
   `motherboard_temperature` is still available for custom panels.
 - The WebUI validates all settings and rejects requests from other websites.
 - `asterctl` is restarted with an increasing delay after repeated errors.
-- Images are only published manually and after all tests have passed.
+- Images are only published manually and after all tests have passed. Dependencies are checked for known vulnerabilities.
 - Updated dependencies with known vulnerabilities.

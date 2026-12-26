@@ -116,7 +116,7 @@ These variables are used on every start:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DEVICE` | `/dev/ttyACM0` | USB UART device path. If it does not exist, the serial devices available in the container are searched for `USB_ID`. |
+| `DEVICE` | `/dev/ttyACM0` | USB UART device path. If it does not exist, the serial devices available in the container are searched for `USB_ID`. The WebUI is also available without a display, which is connected as soon as it is found. |
 | `USB_ID` | `0416:90A1` | USB VID:PID of the display. |
 | `TZ` | `UTC` | Timezone for clock display (auto-detects from Unraid `var.ini`). |
 | `WEB_PORT` | `8744` | Port for the embedded WebUI server. |
@@ -158,7 +158,7 @@ Spun-down disks are skipped, and `smartctl -n standby` is used to not wake up a 
 
 The panels are defined in `/config/monitor.json`, see the [upstream documentation](aoostar-rs/docs/sensor/README.md). Files you have changed in `/config` are never overwritten. If a new version includes a different layout or sensor mapping, it is stored next to your file with a `.new` suffix. Delete your file and restart the container to get the latest version.
 
-An executable script `/config/custom_sensors.sh` is started with the container and can provide additional sensor files in `/tmp/sensors`.
+An executable script `/config/custom_sensors.sh` is started with the container and can provide additional sensor files in `/tmp/sensors`. It can either run continuously or only once: it's restarted after an error (exit code other than 0), but not after a successful exit.
 
 ---
 

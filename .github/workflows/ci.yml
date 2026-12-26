@@ -53,6 +53,10 @@ jobs:
       - name: Verify third-party licenses
         run: python3 scripts/third-party-licenses.py --check
 
+  audit:
+    name: Security
+    uses: ./.github/workflows/audit.yml
+
   image:
     name: Build and start container image
     runs-on: ubuntu-24.04
@@ -78,10 +82,12 @@ jobs:
 
       - name: Start container
         run: |
-          docker run -d --name ci -e SWITCH_TIME=77 aoostar-display:ci
+          docker run -d --name ci -p 8744:8744 -e SWITCH_TIME=77 aoostar-display:ci
           sleep 10
           docker logs ci
-          # There is no display in CI: only the metrics collector and the configuration can be verified
+          # There is no display in CI: the WebUI must be available nevertheless
+          curl -sSf http://localhost:8744/api/status | grep -q '"display_connected":false'
+          curl -sSf -o preview.jpg http://localhost:8744/api/preview && file preview.jpg | grep JPEG
           docker exec ci pgrep aster-sysinfo
           docker exec ci grep -q '"switchTime": 77' /config/settings.json
           docker exec ci grep -q '^cpu_' /tmp/sensors/values.txt
