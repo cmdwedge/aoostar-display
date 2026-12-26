@@ -1,8 +1,8 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>aoostar-display</Name>
-  <Repository>aoostar-display:latest</Repository>
-  <Registry></Registry>
+  <Repository>ghcr.io/cmdwedge/aoostar-display:latest</Repository>
+  <Registry>https://ghcr.io/cmdwedge/aoostar-display</Registry>
   <Network>host</Network>
   <MyIP></MyIP>
   <Shell>bash</Shell>
