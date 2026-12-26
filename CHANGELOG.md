@@ -42,6 +42,7 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 - Optional WebUI password with the `WEB_PASSWORD` environment variable.
 - Protection against DNS rebinding, and the `WEB_ALLOWED_HOSTS` environment variable.
 - License information in the container image.
+- Icon for the Unraid template.
 
 ### Changed
 - Panel 2 shows the temperature of the hottest drive below "STORAGE" instead of the mainboard temperature. The sensor
