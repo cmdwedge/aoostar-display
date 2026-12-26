@@ -8,6 +8,7 @@
 pub mod cfg;
 pub mod font;
 mod format_value;
+pub mod http;
 pub mod img;
 pub mod render;
 pub mod sensors;

@@ -121,6 +121,7 @@ These variables are used on every start:
 | `TZ` | `UTC` | Timezone for clock display (auto-detects from Unraid `var.ini`). |
 | `WEB_PORT` | `8744` | Port for the embedded WebUI server. |
 | `WEB_PASSWORD` | | Password for the WebUI (any username). No login required if not set. |
+| `WEB_ALLOWED_HOSTS` | | Additional host names for opening the WebUI without a password, separated by commas. Only required for names with a public domain, e.g. `nas.example.com`. |
 | `ENABLE_SYSINFO` | `true` | Collect system metrics. Disable to only use your own sensor files. |
 | `PANEL_CONFIG` | | Path of an alternative panel configuration instead of `/config/monitor.json`. |
 | `AUTO_OFF_ON_STOP` | `true` | Turn off LCD backlight on container stop. |
@@ -163,7 +164,7 @@ An executable script `/config/custom_sensors.sh` is started with the container a
 
 ## Security
 
-- **WebUI**: there is no login by default. Everyone in your network can open it, change the settings, and see container and VM names. Set `WEB_PASSWORD` to require a password. The connection is not encrypted: never expose the port to the internet.
+- **WebUI**: there is no login by default. Everyone in your network can open it, change the settings, and see container and VM names. Set `WEB_PASSWORD` to require a password. Without a password, the WebUI can only be opened with the IP address or a local name like `tower` or `tower.local`: this prevents access by malicious websites with DNS rebinding. Other names must be added to `WEB_ALLOWED_HOSTS`. The connection is not encrypted: never expose the port to the internet.
 - **Docker socket**: only used to read the container list for Panel 4. Be aware that access to the Docker socket is equivalent to root access on the host, and that a read-only (`:ro`) mount does **not** restrict this. If you don't want to grant this permission, omit the mount: everything else works without it.
 
 ---

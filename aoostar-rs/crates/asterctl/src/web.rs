@@ -5,6 +5,7 @@
 //! Serves the configuration dashboard and live display preview.
 
 use crate::cfg::{Settings, load_settings};
+use crate::http::{self, Limits, Request, Response};
 use crate::web_assets::INDEX_HTML;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -12,29 +13,34 @@ use log::{error, info, warn};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::net::{Ipv6Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use tiny_http::{Header, Method, Request, Response, Server};
 
 const AOOSTAR_LOGO_PNG: &[u8] = include_bytes!("aoostar_logo.png");
 const SCREEN_POWER_FILE: &str = "/tmp/screen_power";
-const MAX_REQUEST_BODY_BYTES: u64 = 65_536;
-/// Maximum number of requests handled at the same time.
-const MAX_CONCURRENT_REQUESTS: usize = 64;
+/// Domains which are only resolved in the local network and can't be registered by anyone else.
+const LOCAL_DOMAINS: [&str; 6] = [
+    ".local",
+    ".lan",
+    ".home",
+    ".home.arpa",
+    ".internal",
+    ".localdomain",
+];
 
 /// Serializes file updates from concurrent requests.
 static FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-type HttpResponse = Response<Cursor<Vec<u8>>>;
 
 pub struct WebServerConfig {
     pub port: u16,
     pub settings_path: PathBuf,
     /// Optional password for HTTP basic authentication. The username is ignored.
     pub password: Option<String>,
+    /// Additional host names for accessing the WebUI without a password.
+    pub allowed_hosts: Vec<String>,
     /// Number of defined panels, used to validate the active panel selection.
     pub panel_count: usize,
     pub latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
@@ -60,10 +66,10 @@ fn write_file_atomic(target: &Path, contents: &[u8]) -> std::io::Result<()> {
 pub fn start_web_server(config: WebServerConfig) {
     thread::spawn(move || {
         let addr = format!("0.0.0.0:{}", config.port);
-        let server = match Server::http(&addr) {
-            Ok(s) => {
+        let listener = match TcpListener::bind(&addr) {
+            Ok(listener) => {
                 info!("WebUI server listening at http://{}", addr);
-                s
+                listener
             }
             Err(e) => {
                 error!("Failed to start WebUI server on {}: {}", addr, e);
@@ -74,70 +80,42 @@ pub fn start_web_server(config: WebServerConfig) {
             info!("WebUI is not password protected. Set WEB_PASSWORD to require a login.");
         }
 
-        let config = Arc::new(config);
-        let active_requests = Arc::new(AtomicUsize::new(0));
-
-        // tiny_http has no read timeout: every request needs its own thread, otherwise a single stalled
-        // client would block all others.
-        for mut request in server.incoming_requests() {
-            while active_requests.load(Ordering::Acquire) >= MAX_CONCURRENT_REQUESTS {
-                thread::sleep(std::time::Duration::from_millis(50));
-            }
-            active_requests.fetch_add(1, Ordering::AcqRel);
-
-            let config = config.clone();
-            let guard = RequestGuard(active_requests.clone());
-            let handler = move || {
-                let _guard = guard;
-                let response = handle_request(&config, &mut request);
-                let _ = request.respond(response);
-            };
-            if let Err(e) = thread::Builder::new().name("web".into()).spawn(handler) {
-                error!("Failed to start WebUI request thread: {e}");
-            }
-        }
+        http::serve(listener, Limits::default(), move |request| {
+            handle_request(&config, request)
+                .with_header("X-Content-Type-Options", "nosniff")
+                // the page must not be embedded in other sites (clickjacking)
+                .with_header("X-Frame-Options", "DENY")
+        });
     });
 }
 
-/// Decrements the active request counter when dropped, even if the request thread panics.
-struct RequestGuard(Arc<AtomicUsize>);
-
-impl Drop for RequestGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+fn json_response(json: impl Into<String>) -> Response {
+    Response::new(200, "application/json", json.into()).with_header("Cache-Control", "no-store")
 }
 
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid static header")
-}
-
-fn data_response(content_type: &str, data: impl Into<Vec<u8>>) -> HttpResponse {
-    Response::from_data(data)
-        .with_header(header("Content-Type", content_type))
-        .with_header(header("X-Content-Type-Options", "nosniff"))
-        // the page must not be embedded in other sites (clickjacking)
-        .with_header(header("X-Frame-Options", "DENY"))
-}
-
-fn json_response(json: impl Into<String>) -> HttpResponse {
-    data_response("application/json", json.into()).with_header(header("Cache-Control", "no-store"))
-}
-
-fn success_response() -> HttpResponse {
+fn success_response() -> Response {
     json_response(r#"{"success":true}"#)
 }
 
-fn error_response(status: u16, message: impl Into<String>) -> HttpResponse {
-    data_response("text/plain; charset=utf-8", message.into()).with_status_code(status)
-}
-
-fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
-    request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv(name))
-        .map(|h| h.value.as_str())
+/// Verify the `Host` header if the WebUI is not password protected.
+///
+/// Prevents DNS rebinding: a website can point its own domain to an address in the local network, and
+/// is then allowed by the browser to access the WebUI. This is not possible with an IP address or a
+/// local host name. A password also prevents it: the browser doesn't send it to another domain.
+fn is_allowed_host(host: &str, allowed_hosts: &[String]) -> bool {
+    // IPv6 addresses are always enclosed in brackets
+    if let Some((address, _)) = host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        return address.parse::<Ipv6Addr>().is_ok();
+    }
+    let name = host.split(':').next().unwrap_or_default();
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    !name.contains('.')
+        || name.parse::<std::net::Ipv4Addr>().is_ok()
+        || LOCAL_DOMAINS.iter().any(|domain| name.ends_with(domain))
+        || allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&name))
 }
 
 /// Verify the password of a HTTP basic `Authorization` header. The username is ignored.
@@ -169,62 +147,62 @@ fn is_authorized(authorization: Option<&str>, password: &str) -> bool {
 /// Only accepts JSON content: browsers can't send it to another site without permission of the
 /// server (CORS preflight request), which is never given. This prevents that any website opened in a
 /// browser on the local network is able to change settings (CSRF).
-fn read_json_body(request: &mut Request) -> Result<String, HttpResponse> {
-    let is_json = request_header(request, "Content-Type")
+fn read_json_body(request: &Request) -> Result<&str, Response> {
+    let is_json = request
+        .header("Content-Type")
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
     if !is_json {
-        return Err(error_response(415, "Content-Type must be application/json"));
+        return Err(Response::text(415, "Content-Type must be application/json"));
     }
 
-    let mut body = String::new();
-    request
-        .as_reader()
-        .take(MAX_REQUEST_BODY_BYTES + 1)
-        .read_to_string(&mut body)
-        .map_err(|e| error_response(400, format!("Error reading body: {e}")))?;
-    if body.len() as u64 > MAX_REQUEST_BODY_BYTES {
-        return Err(error_response(413, "Request body exceeds 64 KB limit"));
-    }
-    Ok(body)
+    std::str::from_utf8(&request.body)
+        .map_err(|_| Response::text(400, "Request body is not valid UTF-8"))
 }
 
-fn handle_request(config: &WebServerConfig, request: &mut Request) -> HttpResponse {
-    if let Some(password) = &config.password
-        && !is_authorized(request_header(request, "Authorization"), password)
+fn handle_request(config: &WebServerConfig, request: &Request) -> Response {
+    if let Some(password) = &config.password {
+        if !is_authorized(request.header("Authorization"), password) {
+            return Response::text(401, "Login required").with_header(
+                "WWW-Authenticate",
+                r#"Basic realm="aoostar-display", charset="UTF-8""#,
+            );
+        }
+    } else if !request
+        .header_values("Host")
+        .all(|host| is_allowed_host(host, &config.allowed_hosts))
     {
-        return error_response(401, "Login required").with_header(header(
-            "WWW-Authenticate",
-            r#"Basic realm="aoostar-display", charset="UTF-8""#,
-        ));
+        // Browsers always send the header, it's only missing in simple scripts
+        warn!("WebUI: Rejected request for an unknown host name");
+        return Response::text(
+            403,
+            "Unknown host name. Use the IP address of the server, or set WEB_ALLOWED_HOSTS or \
+             WEB_PASSWORD in the container settings.",
+        );
     }
 
-    let method = request.method().clone();
-    let url = request.url().to_string();
-    let path = url.split('?').next().unwrap_or("/");
-
-    match (method, path) {
-        (Method::Get, "/") => data_response("text/html; charset=utf-8", INDEX_HTML),
-        (Method::Get, "/api/logo.png") => data_response("image/png", AOOSTAR_LOGO_PNG)
-            .with_header(header("Cache-Control", "max-age=86400")),
-        (Method::Get, "/api/preview") => get_preview(config),
-        (Method::Get, "/api/status") => get_status(config),
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/") => Response::new(200, "text/html; charset=utf-8", INDEX_HTML),
+        ("GET", "/api/logo.png") => Response::new(200, "image/png", AOOSTAR_LOGO_PNG)
+            .with_header("Cache-Control", "max-age=86400"),
+        ("GET", "/api/preview") => get_preview(config),
+        ("GET", "/api/status") => get_status(config),
         // Always return a valid document, even if the file was manually edited and is invalid
-        (Method::Get, "/api/settings") => {
+        ("GET", "/api/settings") => {
             match serde_json::to_string(&load_settings(&config.settings_path)) {
                 Ok(json) => json_response(json),
-                Err(e) => error_response(500, format!("Error serializing settings: {e}")),
+                Err(e) => Response::text(500, format!("Error serializing settings: {e}")),
             }
         }
-        (Method::Post, "/api/settings") => match read_json_body(request) {
-            Ok(body) => post_settings(config, &body),
+        ("POST", "/api/settings") => match read_json_body(request) {
+            Ok(body) => post_settings(config, body),
             Err(response) => response,
         },
-        (Method::Post, "/api/power") => match read_json_body(request) {
-            Ok(body) => post_power(&body),
+        ("POST", "/api/power") => match read_json_body(request) {
+            Ok(body) => post_power(body),
             Err(response) => response,
         },
-        (Method::Post, "/api/panel/switch") => match read_json_body(request) {
+        ("POST", "/api/panel/switch") => match read_json_body(request) {
             Ok(_) => {
                 config.switch_panel_signal.store(true, Ordering::Relaxed);
                 info!("WebUI: Triggered next panel switch");
@@ -232,26 +210,24 @@ fn handle_request(config: &WebServerConfig, request: &mut Request) -> HttpRespon
             }
             Err(response) => response,
         },
-        _ => error_response(404, "Not Found"),
+        _ => Response::text(404, "Not Found"),
     }
 }
 
-fn get_preview(config: &WebServerConfig) -> HttpResponse {
+fn get_preview(config: &WebServerConfig) -> Response {
     let frame = config
         .latest_frame
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     match frame {
-        Some(bytes) => data_response("image/jpeg", bytes).with_header(header(
-            "Cache-Control",
-            "no-cache, no-store, must-revalidate",
-        )),
-        None => error_response(503, "No preview available yet"),
+        Some(bytes) => Response::new(200, "image/jpeg", bytes)
+            .with_header("Cache-Control", "no-cache, no-store, must-revalidate"),
+        None => Response::text(503, "No preview available yet"),
     }
 }
 
-fn get_status(config: &WebServerConfig) -> HttpResponse {
+fn get_status(config: &WebServerConfig) -> Response {
     let power_state = fs::read_to_string(SCREEN_POWER_FILE).unwrap_or_else(|_| "auto".to_string());
     let panel_name = config
         .active_panel_name
@@ -273,26 +249,26 @@ fn get_status(config: &WebServerConfig) -> HttpResponse {
     json_response(status.to_string())
 }
 
-fn post_settings(config: &WebServerConfig, body: &str) -> HttpResponse {
+fn post_settings(config: &WebServerConfig, body: &str) -> Response {
     let settings = match serde_json::from_str::<Settings>(body) {
         Ok(settings) => settings,
         Err(e) => {
             warn!("WebUI: Invalid settings JSON received: {e}");
-            return error_response(400, format!("Invalid settings: {e}"));
+            return Response::text(400, format!("Invalid settings: {e}"));
         }
     };
     if let Err(message) = settings.validate(config.panel_count) {
         warn!("WebUI: Invalid settings received: {message}");
-        return error_response(400, format!("Invalid settings: {message}"));
+        return Response::text(400, format!("Invalid settings: {message}"));
     }
 
     let json = match serde_json::to_string_pretty(&settings) {
         Ok(json) => json,
-        Err(e) => return error_response(500, format!("Error serializing settings: {e}")),
+        Err(e) => return Response::text(500, format!("Error serializing settings: {e}")),
     };
     if let Err(e) = write_file_atomic(&config.settings_path, json.as_bytes()) {
         error!("WebUI: Failed to write {:?}: {e}", config.settings_path);
-        return error_response(500, format!("Failed to write settings: {e}"));
+        return Response::text(500, format!("Failed to write settings: {e}"));
     }
     info!(
         "WebUI: Updated settings saved to {:?}",
@@ -306,14 +282,14 @@ struct PowerRequest {
     action: String,
 }
 
-fn post_power(body: &str) -> HttpResponse {
+fn post_power(body: &str) -> Response {
     let action = match serde_json::from_str::<PowerRequest>(body) {
         Ok(request) if matches!(request.action.as_str(), "on" | "off" | "auto") => request.action,
-        _ => return error_response(400, "Invalid power action (expected on, off, or auto)"),
+        _ => return Response::text(400, "Invalid power action (expected on, off, or auto)"),
     };
     if let Err(e) = write_file_atomic(Path::new(SCREEN_POWER_FILE), action.as_bytes()) {
         error!("WebUI: Failed to write {SCREEN_POWER_FILE}: {e}");
-        return error_response(500, format!("Failed to set screen power: {e}"));
+        return Response::text(500, format!("Failed to set screen power: {e}"));
     }
     info!("WebUI: Set screen power to '{action}'");
     success_response()
@@ -322,7 +298,7 @@ fn post_power(body: &str) -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
 
@@ -341,6 +317,7 @@ mod tests {
                 port,
                 settings_path: dir.join("settings.json"),
                 password: password.map(String::from),
+                allowed_hosts: vec!["nas.example.com".to_string()],
                 panel_count: 5,
                 latest_frame: Arc::new(Mutex::new(Some(vec![1, 2, 3, 4]))),
                 active_panel_name: Arc::new(Mutex::new("test_panel".to_string())),
@@ -478,7 +455,7 @@ mod tests {
     fn test_stalled_client_does_not_block_others() {
         let server = TestServer::start(18748, None);
         let mut stalled = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..20 {
             let mut stream = server.connect();
             stream
                 .write_all(b"POST /api/power HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{")
@@ -496,10 +473,7 @@ mod tests {
     #[test]
     fn test_oversized_body_is_rejected() {
         let server = TestServer::start(18749, None);
-        let response = server.post_json(
-            "/api/settings",
-            &" ".repeat(MAX_REQUEST_BODY_BYTES as usize + 1),
-        );
+        let response = server.post_json("/api/settings", &" ".repeat(http::MAX_BODY_BYTES + 1));
         assert!(response.starts_with("HTTP/1.1 413"), "{response}");
     }
 
@@ -521,5 +495,59 @@ mod tests {
         assert!(auth("admin:wrong!!").starts_with("HTTP/1.1 401"));
         assert!(auth("admin:").starts_with("HTTP/1.1 401"));
         assert!(auth("se:cret").starts_with("HTTP/1.1 401"));
+    }
+
+    #[test]
+    fn test_allowed_hosts() {
+        let allowed = |host: &str| is_allowed_host(host, &["nas.example.com".to_string()]);
+        for host in [
+            "192.168.1.10:8744",
+            "192.168.1.10",
+            "[fd00::1]:8744",
+            "localhost:8744",
+            "Tower:8744",
+            "tower.local:8744",
+            "tower.home.arpa",
+            "NAS.example.com:8744",
+        ] {
+            assert!(allowed(host), "{host}");
+        }
+        for host in [
+            "",
+            ":8744",
+            "evil.example",
+            "evil.example.:8744",
+            "192.168.1.10.evil.example",
+            "evil.nas.example.com",
+            "local.evil.example:8744",
+            "[evil.example]:8744",
+        ] {
+            assert!(!allowed(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn test_dns_rebinding_is_rejected() {
+        let request = |server: &TestServer, headers: &str| {
+            let mut stream = server.connect();
+            write!(stream, "GET /api/status HTTP/1.1\r\n{headers}\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let server = TestServer::start(18751, None);
+        let rejected = request(&server, "Host: evil.example:18751\r\n");
+        assert!(rejected.starts_with("HTTP/1.1 403"), "{rejected}");
+        let rejected = request(&server, "Host: localhost\r\nHost: evil.example\r\n");
+        assert!(rejected.starts_with("HTTP/1.1 403"), "{rejected}");
+        assert!(request(&server, "Host: 127.0.0.1:18751\r\n").starts_with("HTTP/1.1 200"));
+        assert!(request(&server, "").starts_with("HTTP/1.1 200"));
+
+        // any host name can be used with a password, e.g. for a reverse proxy
+        let server = TestServer::start(18752, Some("secret"));
+        let auth = BASE64_STANDARD.encode("admin:secret");
+        let headers = format!("Host: evil.example\r\nAuthorization: Basic {auth}\r\n");
+        assert!(request(&server, &headers).starts_with("HTTP/1.1 200"));
+        assert!(request(&server, "Host: evil.example\r\n").starts_with("HTTP/1.1 401"));
     }
 }

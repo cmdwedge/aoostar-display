@@ -10,6 +10,8 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
   60 seconds as default for disks: set the disk refresh to 10 seconds in the WebUI to get the previous behavior.
 - The SMART option in the WebUI now has precedence over the `ENABLE_SMART` variable.
 - Panel 1 uses the new background image `default_1_overview.jpg`. `default_1_index.jpg` is still included for custom panels.
+- Without a password, the WebUI can only be opened with the IP address or a local host name. Set `WEB_ALLOWED_HOSTS` or
+  `WEB_PASSWORD` to use another name, e.g. for a reverse proxy.
 - API clients must send `POST` requests with the header `Content-Type: application/json`.
 
 ### Fixed
@@ -20,7 +22,9 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 - Unraid: spun-down disks were not recognized and accessed with `smartctl`. Active disks without a temperature were shown as standby.
 - Unraid: pools with a custom name were missing, and SSD temperatures could be shown for the wrong drive.
 - The display and the WebUI stopped working if a panel was selected that does not exist.
-- A single stalled connection blocked the WebUI.
+- Stalled or slow connections blocked the WebUI.
+- A single invalid request could crash the display process, even without knowing the password. The `tiny_http` library was
+  replaced with a minimal server that limits the size, duration, and number of requests.
 - Panels 1 and 2 showed the unit ℃ if Fahrenheit was selected.
 - VM names with special characters like `&` were always shown as stopped.
 - The metrics collector was not restarted after an error.
@@ -29,6 +33,7 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 
 ### Added
 - Optional WebUI password with the `WEB_PASSWORD` environment variable.
+- Protection against DNS rebinding, and the `WEB_ALLOWED_HOSTS` environment variable.
 - License information in the container image.
 
 ### Changed

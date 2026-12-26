@@ -299,10 +299,18 @@ fn run_sensor_panel<B: Into<PathBuf>>(
         settings.general.web_port
     };
 
+    let allowed_hosts = std::env::var("WEB_ALLOWED_HOSTS")
+        .unwrap_or_default()
+        .split([',', ' '])
+        .filter(|host| !host.is_empty())
+        .map(String::from)
+        .collect();
+
     web::start_web_server(web::WebServerConfig {
         port: web_port,
         settings_path: settings_path.clone(),
         password: std::env::var("WEB_PASSWORD").ok().filter(|p| !p.is_empty()),
+        allowed_hosts,
         panel_count: cfg.panels.len(),
         latest_frame: latest_frame.clone(),
         active_panel_name: active_panel_name.clone(),
