@@ -569,10 +569,20 @@ fn run_sensor_panel<B: Into<PathBuf>>(
 
             let is_fahrenheit = settings.is_fahrenheit();
             renderer.set_fahrenheit(is_fahrenheit);
-            render_values.insert(
-                "temperature_unit".to_string(),
-                if is_fahrenheit { "℉" } else { "℃" }.to_string(),
-            );
+            let unit = if is_fahrenheit { "℉" } else { "℃" };
+            render_values.insert("temperature_unit".to_string(), unit.to_string());
+            // The unit is placed next to the number, which is wider from 100 degrees
+            let is_wide = render_values
+                .get("temperature_cpu")
+                .and_then(|v| v.parse::<f32>().ok())
+                .is_some_and(|v| v.round() >= 100.0);
+            for (label, visible) in [
+                ("cpu_temperature_unit", !is_wide),
+                ("cpu_temperature_unit_wide", is_wide),
+            ] {
+                let value = if visible { unit } else { "" };
+                render_values.insert(label.to_string(), value.to_string());
+            }
 
             update_panel(screen, &mut renderer, panel, &render_values, &latest_frame)?;
 
