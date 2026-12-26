@@ -961,7 +961,12 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         const bezel = document.getElementById('lcd-bezel');
         const headerText = document.getElementById('header-status');
         const modeLabel = (data.power_state || 'auto').toUpperCase();
-        if (data.is_sleeping) {
+        if (!data.display_connected) {
+          // the preview is still updated
+          badge.classList.add('sleeping');
+          bezel.classList.remove('sleeping');
+          headerText.textContent = 'Display Not Connected';
+        } else if (data.is_sleeping) {
           badge.classList.add('sleeping');
           bezel.classList.add('sleeping');
           headerText.textContent = 'Backlight Off (' + modeLabel + ')';

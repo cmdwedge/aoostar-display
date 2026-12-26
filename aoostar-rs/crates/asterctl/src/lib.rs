@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod cfg;
+pub mod display;
 pub mod font;
 mod format_value;
 pub mod http;

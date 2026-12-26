@@ -47,6 +47,7 @@ pub struct WebServerConfig {
     pub active_panel_name: Arc<Mutex<String>>,
     pub switch_panel_signal: Arc<AtomicBool>,
     pub is_sleeping: Arc<AtomicBool>,
+    pub display_connected: Arc<AtomicBool>,
     pub sensor_values: Arc<RwLock<HashMap<String, String>>>,
 }
 
@@ -243,6 +244,7 @@ fn get_status(config: &WebServerConfig) -> Response {
     let status = serde_json::json!({
         "power_state": power_state.trim(),
         "is_sleeping": config.is_sleeping.load(Ordering::Relaxed),
+        "display_connected": config.display_connected.load(Ordering::Relaxed),
         "active_panel_name": panel_name,
         "sensors": sensors,
     });
@@ -323,6 +325,7 @@ mod tests {
                 active_panel_name: Arc::new(Mutex::new("test_panel".to_string())),
                 switch_panel_signal: Arc::new(AtomicBool::new(false)),
                 is_sleeping: Arc::new(AtomicBool::new(false)),
+                display_connected: Arc::new(AtomicBool::new(false)),
                 sensor_values: Arc::new(RwLock::new(HashMap::new())),
             });
             Self { port, dir }
@@ -467,6 +470,16 @@ mod tests {
             server
                 .request("GET", "/api/status", "", "")
                 .starts_with("HTTP/1.1 200")
+        );
+    }
+
+    #[test]
+    fn test_status_without_display() {
+        let server = TestServer::start(18754, None);
+        let response = server.request("GET", "/api/status", "", "");
+        assert!(
+            response.contains(r#""display_connected":false"#),
+            "{response}"
         );
     }
 

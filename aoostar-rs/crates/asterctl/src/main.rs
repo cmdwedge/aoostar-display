@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 use asterctl::cfg::{MonitorConfig, Panel, load_custom_panel};
+use asterctl::display::DisplayConnection;
 use asterctl::render::PanelRenderer;
 use asterctl::sensors::{read_filter_file, read_key_value_file, start_file_slurper};
 use asterctl::{cfg, img, web};
@@ -29,7 +30,8 @@ use std::time::{Duration, Instant};
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    /// Serial device, for example, "/dev/cu.usbserial-AB0KOHLS". Takes priority over --usb option.
+    /// Serial device, for example, "/dev/cu.usbserial-AB0KOHLS". Takes priority over --usb option,
+    /// which is only used if the serial device cannot be opened.
     #[arg(short, long)]
     device: Option<String>,
 
@@ -103,35 +105,54 @@ struct Args {
     settings: Option<PathBuf>,
 }
 
+/// Options for opening the display
+struct DisplayOptions {
+    device: Option<String>,
+    usb: Option<String>,
+    write_only: bool,
+    simulate: bool,
+}
+
+impl DisplayOptions {
+    fn open(&self) -> anyhow::Result<AooScreen> {
+        let builder = || {
+            let mut builder = AooScreenBuilder::new();
+            builder.no_init_check(self.write_only);
+            builder
+        };
+        if self.simulate {
+            return builder().simulate();
+        }
+        match (&self.device, &self.usb) {
+            (Some(device), Some(usb)) => builder().open_device(device).or_else(|e| {
+                warn!("{e:#}");
+                builder().open_usb_id(usb)
+            }),
+            (Some(device), None) => builder().open_device(device),
+            (None, Some(usb)) => builder().open_usb_id(usb),
+            (None, None) => builder().open_default(),
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
 
     let args = Args::parse();
 
-    // initialize display with given UART port parameter
-    let mut builder = AooScreenBuilder::new();
-    builder.no_init_check(args.write_only);
-    let mut screen = if args.simulate {
-        builder.simulate()?
-    } else if let Some(device) = args.device {
-        builder.open_device(&device)?
-    } else if let Some(usb) = args.usb {
-        builder.open_usb_id(&usb)?
-    } else {
-        builder.open_default()?
+    let display_options = DisplayOptions {
+        device: args.device,
+        usb: args.usb,
+        write_only: args.write_only,
+        simulate: args.simulate,
     };
 
     // process simple commands
     if args.off {
-        screen.off()?;
-        return Ok(());
+        return display_options.open()?.off();
     } else if args.on {
-        screen.on()?;
-        return Ok(());
+        return display_options.open()?.on();
     }
-
-    // switch on screen for remaining commands
-    screen.init()?;
 
     if let Some(config) = args.config {
         info!("Starting sensor panel mode");
@@ -156,8 +177,9 @@ fn main() -> anyhow::Result<()> {
             }
         });
         let cfg = load_configuration(&config, &cfg_dir, args.panels, &mapping_cfg)?;
+        // The display is opened after starting the WebUI, which must also be available without a display
         run_sensor_panel(
-            &mut screen,
+            display_options,
             cfg,
             settings_path,
             cfg_dir,
@@ -167,6 +189,10 @@ fn main() -> anyhow::Result<()> {
         )?;
         return Ok(());
     }
+
+    // switch on screen for remaining commands
+    let mut screen = display_options.open()?;
+    screen.init()?;
 
     if let Some(image) = args.image {
         info!("Loading and displaying background image {image}...");
@@ -248,7 +274,7 @@ fn load_sensor_filter(mapping_cfg: &Path) -> anyhow::Result<Option<Vec<Regex>>> 
 }
 
 fn run_sensor_panel<B: Into<PathBuf>>(
-    screen: &mut AooScreen,
+    display_options: DisplayOptions,
     mut cfg: MonitorConfig,
     settings_path: PathBuf,
     config_dir: B,
@@ -292,6 +318,7 @@ fn run_sensor_panel<B: Into<PathBuf>>(
     let active_panel_name = Arc::new(Mutex::new(String::new()));
     let switch_panel_signal = Arc::new(AtomicBool::new(false));
     let is_sleeping_flag = Arc::new(AtomicBool::new(false));
+    let display_connected = Arc::new(AtomicBool::new(false));
 
     let web_port = if let Ok(p) = std::env::var("WEB_PORT") {
         p.parse::<u16>().unwrap_or(settings.general.web_port)
@@ -316,9 +343,11 @@ fn run_sensor_panel<B: Into<PathBuf>>(
         active_panel_name: active_panel_name.clone(),
         switch_panel_signal: switch_panel_signal.clone(),
         is_sleeping: is_sleeping_flag.clone(),
+        display_connected: display_connected.clone(),
         sensor_values: sensor_values.clone(),
     });
 
+    let mut display = DisplayConnection::new(move || display_options.open(), display_connected);
     let mut is_sleeping = false;
     let mut latched_standby_sleep = false;
     let mut all_standby_start: Option<Instant> = None;
@@ -494,14 +523,13 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                         "Display power: Entering sleep mode (schedule={}, standby={}). Turning off LCD backlight.",
                         in_sleep_schedule, in_standby_sleep
                     );
-                    if let Err(e) = screen.off() {
-                        error!("Error turning off screen: {e}");
-                    }
+                    display.set_backlight(false);
                     is_sleeping = true;
                     is_sleeping_flag.store(true, Ordering::Relaxed);
                 }
 
                 drop(values);
+                display.ensure_connected(false);
                 if switch_panel_signal.swap(false, Ordering::Relaxed) {
                     break;
                 }
@@ -511,10 +539,7 @@ fn run_sensor_panel<B: Into<PathBuf>>(
 
             if !should_sleep && is_sleeping {
                 info!("Display power: Waking up display. Turning on LCD backlight.");
-                if let Err(e) = screen.on() {
-                    error!("Error turning on screen: {e}");
-                }
-                screen.clear_cache();
+                display.set_backlight(true);
                 is_sleeping = false;
                 is_sleeping_flag.store(false, Ordering::Relaxed);
             }
@@ -584,7 +609,14 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                 render_values.insert(label.to_string(), value.to_string());
             }
 
-            update_panel(screen, &mut renderer, panel, &render_values, &latest_frame)?;
+            display.ensure_connected(true);
+            update_panel(
+                &mut display,
+                &mut renderer,
+                panel,
+                &render_values,
+                &latest_frame,
+            );
 
             let elapsed = upd_start_time.elapsed();
             if refresh > elapsed {
@@ -611,12 +643,12 @@ fn encode_preview_jpeg(image: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
 }
 
 fn update_panel(
-    screen: &mut AooScreen,
+    display: &mut DisplayConnection,
     renderer: &mut PanelRenderer,
     panel: &Panel,
     values: &HashMap<String, String>,
     latest_frame: &Arc<Mutex<Option<Vec<u8>>>>,
-) -> anyhow::Result<()> {
+) {
     debug!("Displaying panel '{}'...", panel.friendly_name());
 
     match renderer.render(panel, values) {
@@ -628,12 +660,10 @@ fn update_panel(
                 }
                 Err(e) => warn!("Failed to encode WebUI preview JPEG: {e}"),
             }
-            screen.send_image(&image)?;
+            display.send_image(&image);
         }
         Err(e) => error!("Error rendering panel '{}': {e:?}", panel.friendly_name()),
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
