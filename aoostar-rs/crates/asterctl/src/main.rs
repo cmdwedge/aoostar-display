@@ -492,6 +492,42 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             );
             render_values.insert("DATE_m_d_h_m_2".to_string(), formatted_dt);
 
+            // Auto-switching 4-card (2-line: Name on top pill, Uptime/Downtime/Specs on bottom pill)
+            // layout for Panel 4 (Docker) and Panel 5 (VMs).
+            // <= 4 items -> 1 page. 5-8 items -> 2 sub-pages switching at 0.5 * switch_time.
+            let card_prefix = match current_panel_id {
+                4 => Some(("docker_item", "docker_slot")),
+                5 => Some(("vm_item", "vm_slot")),
+                _ => None,
+            };
+            if let Some((item_prefix, slot_prefix)) = card_prefix {
+                let count = render_values
+                    .get(&format!("{item_prefix}_count"))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if count > 0 {
+                    let half_switch = switch_time.div_f32(2.0);
+                    let page_offset = if count > 4 && panel_switch_time.elapsed() >= half_switch {
+                        4
+                    } else {
+                        0
+                    };
+                    for card_idx in 0..4 {
+                        let item_idx = page_offset + card_idx;
+                        let name = render_values
+                            .get(&format!("{item_prefix}[{item_idx}]_name"))
+                            .cloned()
+                            .unwrap_or_default();
+                        let detail = render_values
+                            .get(&format!("{item_prefix}[{item_idx}]_detail"))
+                            .cloned()
+                            .unwrap_or_default();
+                        render_values.insert(format!("{slot_prefix}[{}]", card_idx * 2), name);
+                        render_values.insert(format!("{slot_prefix}[{}]", card_idx * 2 + 1), detail);
+                    }
+                }
+            }
+
             update_panel(screen, &mut renderer, panel, &render_values, &latest_frame)?;
 
             let elapsed = upd_start_time.elapsed();

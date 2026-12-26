@@ -1071,6 +1071,9 @@ impl SysinfoSource {
 
                 let slots = build_docker_slots(&containers, &self.pinned_containers);
                 write_slots(sensors, "docker_slot", &slots);
+
+                let items = build_docker_items(&containers, &self.pinned_containers);
+                write_items(sensors, "docker_item", &items);
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -1085,6 +1088,7 @@ impl SysinfoSource {
                 add_sensor(sensors, "docker_stopped_summary", "");
                 add_sensor(sensors, "docker_all_containers", "");
                 write_slots(sensors, "docker_slot", &[]);
+                write_items(sensors, "docker_item", &[]);
             }
         }
     }
@@ -1132,6 +1136,9 @@ impl SysinfoSource {
 
                 let slots = build_vm_slots(&vms, &self.pinned_vms);
                 write_slots(sensors, "vm_slot", &slots);
+
+                let items = build_vm_items(&vms, &self.pinned_vms);
+                write_items(sensors, "vm_item", &items);
             }
             None => {
                 let msg = format!("libvirt config {:?} not mounted or VM service stopped", self.libvirt_config_dir);
@@ -1146,6 +1153,7 @@ impl SysinfoSource {
                 add_sensor(sensors, "vm_alloc_summary", "");
                 add_sensor(sensors, "vm_all_vms", "");
                 write_slots(sensors, "vm_slot", &[]);
+                write_items(sensors, "vm_item", &[]);
             }
         }
     }
@@ -1187,6 +1195,77 @@ fn write_slots(sensors: &mut HashMap<String, String>, prefix: &str, slots: &[Str
     for idx in 0..MAX_WATCH_SLOTS {
         let value = slots.get(idx).map(|s| s.as_str()).unwrap_or("");
         add_sensor(sensors, format!("{prefix}[{idx}]"), value);
+    }
+}
+
+fn write_items(sensors: &mut HashMap<String, String>, prefix: &str, items: &[(String, String)]) {
+    add_sensor(sensors, format!("{prefix}_count"), items.len());
+    for idx in 0..MAX_WATCH_SLOTS {
+        if let Some((name, detail)) = items.get(idx) {
+            add_sensor(sensors, format!("{prefix}[{idx}]_name"), name);
+            add_sensor(sensors, format!("{prefix}[{idx}]_detail"), detail);
+        } else {
+            add_sensor(sensors, format!("{prefix}[{idx}]_name"), "");
+            add_sensor(sensors, format!("{prefix}[{idx}]_detail"), "");
+        }
+    }
+}
+
+fn truncate_display(name: &str, max_chars: usize) -> String {
+    if name.chars().count() > max_chars {
+        let mut short: String = name.chars().take(max_chars - 1).collect();
+        short.push('\u{2026}');
+        short
+    } else {
+        name.to_string()
+    }
+}
+
+/// Extract a compact duration token (e.g. "3d", "2h", "45m", "12s") from Docker's Status string.
+pub fn parse_docker_duration(status: &str) -> Option<String> {
+    let lower = status.to_lowercase();
+    let units = [
+        ("year", "y"),
+        ("month", "mo"),
+        ("week", "w"),
+        ("day", "d"),
+        ("hour", "h"),
+        ("minute", "m"),
+        ("second", "s"),
+    ];
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for i in 0..tokens.len() {
+        let tok = tokens[i].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if tok == "an" || tok == "a" {
+            if let Some(next) = tokens.get(i + 1) {
+                let next_clean = next.trim_matches(|c: char| !c.is_ascii_alphabetic());
+                for (word, abbr) in units {
+                    if next_clean == word || next_clean == format!("{word}s") {
+                        return Some(format!("1{abbr}"));
+                    }
+                }
+            }
+        } else if tok.chars().all(|c| c.is_ascii_digit()) && !tok.is_empty() {
+            if let Some(next) = tokens.get(i + 1) {
+                let next_clean = next.trim_matches(|c: char| !c.is_ascii_alphabetic());
+                for (word, abbr) in units {
+                    if next_clean == word || next_clean == format!("{word}s") {
+                        return Some(format!("{tok}{abbr}"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Format a rich 2nd-line detail string with uptime or downtime for a Docker card.
+pub fn format_docker_detail(c: &ContainerInfo) -> String {
+    let state = c.short_state();
+    match parse_docker_duration(&c.status) {
+        Some(dur) if c.is_running() => format!("{state} {dur}"),
+        Some(dur) => format!("{state} {dur} ago"),
+        None => state.to_string(),
     }
 }
 
@@ -1317,6 +1396,46 @@ pub fn build_docker_slots(containers: &[ContainerInfo], pinned: &[String]) -> Ve
 
     slots.truncate(MAX_WATCH_SLOTS);
     slots
+}
+
+/// Rich `(name, detail)` pairs for the auto-switching 4-card (2-line) Docker panel layout.
+pub fn build_docker_items(containers: &[ContainerInfo], pinned: &[String]) -> Vec<(String, String)> {
+    let is_pinned = |name: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(name));
+    let mut items: Vec<(String, String)> = Vec::new();
+
+    let mut problems: Vec<&ContainerInfo> = containers
+        .iter()
+        .filter(|c| c.is_problem() && !is_pinned(&c.name))
+        .collect();
+    problems.sort_by_key(|c| c.name.to_lowercase());
+    items.extend(
+        problems
+            .iter()
+            .map(|c| (truncate_display(&c.name, 14), format_docker_detail(c))),
+    );
+
+    if pinned.is_empty() {
+        let mut running: Vec<&ContainerInfo> = containers
+            .iter()
+            .filter(|c| c.is_running() && !c.is_problem())
+            .collect();
+        running.sort_by_key(|c| c.name.to_lowercase());
+        items.extend(
+            running
+                .iter()
+                .map(|c| (truncate_display(&c.name, 14), format_docker_detail(c))),
+        );
+    } else {
+        for p in pinned {
+            match containers.iter().find(|c| c.name.eq_ignore_ascii_case(p)) {
+                Some(c) => items.push((truncate_display(&c.name, 14), format_docker_detail(c))),
+                None => items.push((truncate_display(p, 14), "Missing".to_string())),
+            }
+        }
+    }
+
+    items.truncate(MAX_WATCH_SLOTS);
+    items
 }
 
 /// Minimal HTTP/1.0 GET over the Docker Unix socket (HTTP/1.0 avoids chunked transfer encoding).
@@ -1474,6 +1593,37 @@ pub fn build_vm_slots(vms: &[VmInfo], pinned: &[String]) -> Vec<String> {
     }
     slots.truncate(MAX_WATCH_SLOTS);
     slots
+}
+
+/// Rich `(name, detail)` pairs for the auto-switching 4-card (2-line) VM panel layout.
+pub fn build_vm_items(vms: &[VmInfo], pinned: &[String]) -> Vec<(String, String)> {
+    let detail = |v: &VmInfo| {
+        if v.vcpus > 0 || v.mem_kib > 0 {
+            format!("{} \u{2022} {}C / {}", v.short_state(), v.vcpus, format_vm_memory(v.mem_kib))
+        } else {
+            v.short_state().to_string()
+        }
+    };
+
+    let mut items: Vec<(String, String)> = Vec::new();
+    if pinned.is_empty() {
+        let mut sorted: Vec<&VmInfo> = vms.iter().collect();
+        sorted.sort_by_key(|v| (!v.is_active(), v.name.to_lowercase()));
+        items.extend(
+            sorted
+                .iter()
+                .map(|v| (truncate_display(&v.name, 14), detail(v))),
+        );
+    } else {
+        for p in pinned {
+            match vms.iter().find(|v| v.name.eq_ignore_ascii_case(p)) {
+                Some(v) => items.push((truncate_display(&v.name, 14), detail(v))),
+                None => items.push((truncate_display(p, 14), "Missing".to_string())),
+            }
+        }
+    }
+    items.truncate(MAX_WATCH_SLOTS);
+    items
 }
 
 fn add_sensor(
@@ -2375,7 +2525,37 @@ mod tests {
         assert_eq!(slots, vec!["HomeAssis\u{2026}: Up", "Windows 11: Off"]);
         assert_eq!(format_vm_memory(ha.mem_kib), "4G");
 
+        let vm_items = build_vm_items(&vms, &[]);
+        assert_eq!(
+            vm_items,
+            vec![
+                ("HomeAssistant".to_string(), "Up \u{2022} 2C / 4G".to_string()),
+                ("Windows 11".to_string(), "Off \u{2022} 8C / 16G".to_string()),
+            ]
+        );
+
         assert!(collect_vms(&root.path().join("missing"), &run).is_none());
+    }
+
+    #[test]
+    fn test_docker_duration_and_items() {
+        assert_eq!(parse_docker_duration("Up 3 days (healthy)"), Some("3d".to_string()));
+        assert_eq!(parse_docker_duration("Up About an hour"), Some("1h".to_string()));
+        assert_eq!(parse_docker_duration("Exited (1) 5 minutes ago"), Some("5m".to_string()));
+        assert_eq!(parse_docker_duration("Exited (137) 2 weeks ago"), Some("2w".to_string()));
+
+        let c_up = ContainerInfo {
+            name: "plex".to_string(),
+            state: "running".to_string(),
+            status: "Up 3 days (healthy)".to_string(),
+        };
+        let c_crash = ContainerInfo {
+            name: "sonarr".to_string(),
+            state: "exited".to_string(),
+            status: "Exited (1) 12 minutes ago".to_string(),
+        };
+        assert_eq!(format_docker_detail(&c_up), "Up 3d");
+        assert_eq!(format_docker_detail(&c_crash), "Crash 12m ago");
     }
 
     #[test]

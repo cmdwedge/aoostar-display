@@ -385,24 +385,25 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       font-weight: 600;
     }
     .watchlist-box {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-      gap: 8px;
-      max-height: 220px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 260px;
       overflow-y: auto;
-      padding: 2px;
+      padding: 2px 6px 2px 2px;
     }
     .watchlist-item {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       background: #101520;
-      padding: 8px 10px;
+      padding: 8px 12px;
       border-radius: 8px;
       border: 1px solid var(--card-border);
       cursor: pointer;
       font-size: 13px;
-      overflow: hidden;
+      min-height: 36px;
+      flex-shrink: 0;
     }
     .watchlist-item span {
       white-space: nowrap;
@@ -744,14 +745,16 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
             </tbody>
           </table>
         </div>
+      </div>
 
+      <div class="grid" style="margin-top:24px;">
         <!-- Panel 4 Card -->
         <div class="card">
           <div class="card-title" style="justify-content:space-between;">
             <span>Panel 4 &mdash; Docker Watchlist</span>
             <span class="active-iface-tag" id="docker-pin-count">0 / 8 pinned</span>
           </div>
-          <p class="hint">Pin up to 8 containers for the front LCD. Leave empty to show running containers A&ndash;Z. Any crashed or unhealthy container always surfaces automatically.</p>
+          <p class="hint">Pin up to 8 containers. &le; 4 shows 1 full card each (name + uptime/downtime). 5&ndash;8 auto-flips between 2 sub-pages every half rotation interval.</p>
           <div id="docker-watchlist" class="watchlist-empty">Waiting for Docker socket (mount <code>/var/run/docker.sock:ro</code>)...</div>
         </div>
 
@@ -761,7 +764,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <span>Panel 5 &mdash; VM Watchlist</span>
             <span class="active-iface-tag" id="vm-pin-count">0 / 8 pinned</span>
           </div>
-          <p class="hint">Pin up to 8 virtual machines for the front LCD. Leave empty to show running/paused VMs first, then A&ndash;Z.</p>
+          <p class="hint">Pin up to 8 VMs. &le; 4 shows 1 full card each (name + state / vCPU / RAM). 5&ndash;8 auto-flips between 2 sub-pages every half rotation interval.</p>
           <div id="vm-watchlist" class="watchlist-empty">Waiting for libvirt VM dirs (mount <code>/etc/libvirt/qemu:ro</code> and <code>/var/run/libvirt/qemu:ro</code>)...</div>
         </div>
       </div>
