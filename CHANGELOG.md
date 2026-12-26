@@ -3,7 +3,9 @@
 Changes of the container and the modified `aoostar-rs` tools.
 See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes up to the fork.
 
-## Unreleased
+## 1.0.0 - 2026-12-26
+
+First release. The changes below are relative to the earlier images without a version number.
 
 ### Upgrade notes
 - `diskRefreshSeconds` and `sensorRefreshSeconds` in `settings.json` were ignored and are now used. Older versions stored
