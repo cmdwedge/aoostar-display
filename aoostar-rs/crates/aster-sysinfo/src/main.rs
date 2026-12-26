@@ -25,6 +25,9 @@ use sysinfo::{Components, DiskKind, Disks, Networks, System};
 use tempfile::Builder;
 
 /// Proof of concept sensor value collection for the asterctl screen control tool.
+/// Interval for checking if settings.json was modified while waiting for the next update
+const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
@@ -160,10 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        let elapsed = upd_start_time.elapsed();
-        if refresh > elapsed {
-            sleep(refresh - elapsed);
-        }
+        sysinfo_source.wait_for_update(refresh.saturating_sub(upd_start_time.elapsed()));
     }
 
     Ok(())
@@ -439,16 +439,37 @@ impl SysinfoSource {
         effective_interval(cli_value, self.settings_disk_refresh)
     }
 
+    /// Wait until the next update is due. Returns early if `settings.json` was modified, otherwise a
+    /// change would only be applied after the current interval of up to 5 minutes.
+    pub fn wait_for_update(&self, duration: Duration) {
+        let start = Instant::now();
+        loop {
+            let remaining = duration.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            sleep(remaining.min(SETTINGS_CHECK_INTERVAL));
+            if self.modified_settings_mtime().is_some() {
+                return;
+            }
+        }
+    }
+
+    /// Modification time of `settings.json` if it's not the version which was last loaded.
+    fn modified_settings_mtime(&self) -> Option<SystemTime> {
+        fs::metadata(&self.settings_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .filter(|mtime| Some(*mtime) != self.last_settings_mtime)
+    }
+
     /// Checks if `settings.json` changed on disk and live-reloads `tempUnit`, `interface`, `enableSmart`,
     /// and the refresh intervals.
     /// Returns `true` if any setting changed.
     pub fn check_reload_settings(&mut self) -> bool {
-        let Ok(mtime) = fs::metadata(&self.settings_path).and_then(|m| m.modified()) else {
+        let Some(mtime) = self.modified_settings_mtime() else {
             return false;
         };
-        if Some(mtime) == self.last_settings_mtime {
-            return false;
-        }
         self.last_settings_mtime = Some(mtime);
 
         let mut changed = false;
@@ -3086,6 +3107,32 @@ mod tests {
         assert_eq!(effective_interval(0, Some(5)), Duration::ZERO);
         assert_eq!(effective_interval(2, None), Duration::from_secs(2));
         assert_eq!(effective_interval(2, Some(5)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_modified_settings_end_waiting() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), r#"{"sensors":{"sensorRefreshSeconds":300}}"#).unwrap();
+        let mut source = SysinfoSource::new(Some(tmp.path().to_path_buf()), None, None);
+        source.check_reload_settings();
+        assert_eq!(source.sensor_refresh(2), Duration::from_secs(300));
+
+        // not modified: wait for the full duration
+        let start = Instant::now();
+        source.wait_for_update(Duration::from_millis(300));
+        assert!(start.elapsed() >= Duration::from_millis(300));
+
+        let path = tmp.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            sleep(Duration::from_millis(100));
+            fs::write(path, r#"{"sensors":{"sensorRefreshSeconds":5}}"#).unwrap();
+        });
+        let start = Instant::now();
+        source.wait_for_update(source.sensor_refresh(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        writer.join().unwrap();
+        assert!(source.check_reload_settings());
+        assert_eq!(source.sensor_refresh(2), Duration::from_secs(5));
     }
 
     #[test]
