@@ -27,7 +27,7 @@
   <Category>Status: Tools: System: Hardware:</Category>
   <WebUI>http://[IP]:[PORT:8744]</WebUI>
   <TemplateURL></TemplateURL>
-  <Icon>https://raw.githubusercontent.com/cmdwedge/aoostar-display/main/aoostar-rs/docs/img/sensor_mode1.png</Icon>
+  <Icon>https://raw.githubusercontent.com/cmdwedge/aoostar-display/main/unraid-template/icon.png</Icon>
   <ExtraParams></ExtraParams>
   <PostArgs></PostArgs>
   <CPUset></CPUset>
