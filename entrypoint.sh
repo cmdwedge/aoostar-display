@@ -14,14 +14,25 @@ RESTART_DELAY_MAX=60
 # A service running at least this long is considered stable: the restart delay is reset
 STABLE_SECONDS=60
 
+# Send SIGTERM to a process, including its process group if it was started with setsid.
+terminate() {
+    kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true
+}
+
 # Run a command and restart it whenever it exits, with an increasing delay for repeated failures.
+# With --until-success, it's not restarted after a successful exit.
 # Must be started in the background. SIGTERM stops the command and the supervisor.
 supervise() {
+    local until_success=""
+    if [ "$1" = "--until-success" ]; then
+        until_success=1
+        shift
+    fi
     local name="$1"
     shift
     local child="" delay=$RESTART_DELAY_MIN started exit_code
 
-    trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true; wait; exit 0' TERM
+    trap '[ -z "$child" ] || terminate "$child"; wait; exit 0' TERM
 
     while true; do
         started=$SECONDS
@@ -29,6 +40,13 @@ supervise() {
         child=$!
         exit_code=0
         wait "$child" || exit_code=$?
+
+        if [ -n "$until_success" ] && [ "$exit_code" -eq 0 ]; then
+            log_info "$name finished."
+            return 0
+        fi
+        # Background processes of a failed script would be started a second time
+        kill -TERM -- "-$child" 2>/dev/null || true
 
         if [ $((SECONDS - started)) -ge "$STABLE_SECONDS" ]; then
             delay=$RESTART_DELAY_MIN
@@ -274,7 +292,11 @@ fi
 # ------------------------------------------------------------------------------
 if [ -x "/config/custom_sensors.sh" ]; then
     log_info "Found custom sensor script /config/custom_sensors.sh. Starting..."
-    /config/custom_sensors.sh "$SENSOR_FILE" &
+    # In its own process group, so that background processes of the script are stopped as well. It's started
+    # by bash, because setsid cannot execute scripts without a shebang line.
+    # shellcheck disable=SC2016 # expanded by the new shell
+    supervise --until-success custom_sensors.sh \
+        setsid bash -c '"$0" "$@"' /config/custom_sensors.sh "$SENSOR_FILE" &
     CUSTOM_PID=$!
 elif [ -e "/config/custom_sensors.sh" ]; then
     log_warn "Ignoring /config/custom_sensors.sh: the file is not executable (chmod +x)."
@@ -306,17 +328,17 @@ ASTERCTL_ARGS=(
     "--settings" "$SETTINGS_FILE"
 )
 
-# Runs in its own process. The device is detected on every start: the name may change after a reconnect.
+# Runs in its own process. If the display is missing or gets disconnected, asterctl keeps running and looks for
+# the device, and for its USB ID: the device name may change after a reconnect.
 run_asterctl() {
     local device
     device=$(detect_device)
-    if [ -n "$device" ]; then
-        log_info "Starting asterctl display daemon on $device..."
-        exec /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" --device "$device"
+    if [ -z "$device" ]; then
+        log_warn "Display device '$DEVICE' not found. Ensure it is passed to the container (e.g. '--device=/dev/ttyACM0')."
+        device="$DEVICE"
     fi
-    log_warn "Display device '$DEVICE' not found. Ensure it is passed to the container (e.g. '--device=/dev/ttyACM0')."
-    log_info "Starting asterctl display daemon with USB device lookup $USB_ID..."
-    exec /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" --usb "$USB_ID"
+    log_info "Starting asterctl display daemon on $device..."
+    exec /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" --device "$device" --usb "$USB_ID"
 }
 
 log_info "Launching asterctl with arguments: ${ASTERCTL_ARGS[*]}"
