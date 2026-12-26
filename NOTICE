@@ -1,0 +1,39 @@
+aoostar-display
+Copyright (c) 2025 Markus Zehnder (aoostar-rs: https://github.com/zehnm/aoostar-rs)
+Copyright (c) 2026 cmdwedge (container, WebUI, Unraid, Docker and VM integration)
+
+The source code is licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE) or the
+MIT license (LICENSE-MIT), at your option.
+
+The directory aoostar-rs is a modified copy of aoostar-rs. The changes are listed in CHANGELOG.md and
+in the git history.
+
+
+Files with other terms
+----------------------
+
+The licenses above only cover the source code. They do NOT cover:
+
+- aoostar-rs/fonts/DejaVuSans.ttf: see aoostar-rs/fonts/DejaVuSans.ttf.LICENSE
+- aoostar-rs/fonts/HarmonyOS_Sans_SC_Bold.ttf: HarmonyOS Sans, Copyright Huawei Device Co., Ltd.
+  Subject to Huawei's font license terms. aoostar-rs/fonts/HarmonyOS_Sans_SC.LICENSE is the
+  information included in aoostar-rs.
+- The AOOSTAR name and logo (aoostar-rs/crates/asterctl/src/aoostar_logo.png), which belong to their
+  owner. This project is not affiliated with or endorsed by AOOSTAR.
+- The panel background and progress images in aoostar-rs/cfg and config. They are based on the
+  panels of the AOOSTAR-X software.
+
+
+Third-party software in the container image
+-------------------------------------------
+
+- The binaries asterctl and aster-sysinfo contain the Rust crates listed in THIRD-PARTY-LICENSES.txt.
+  The crate serialport is licensed under the Mozilla Public License 2.0. It is used without
+  modifications. The source code is available at https://crates.io/crates/serialport and
+  https://github.com/serialport/serialport-rs.
+- The binaries are statically linked with the Rust standard library (MIT OR Apache-2.0,
+  https://github.com/rust-lang/rust) and may be linked with musl libc (MIT, https://musl.libc.org).
+- The image is based on Alpine Linux and contains unmodified Alpine packages (such as bash, coreutils
+  and smartmontools) with their own licenses, including the GNU General Public License. The license of
+  every package can be displayed with `apk info --license <package>`. Sources and build scripts are
+  available at https://gitlab.alpinelinux.org/alpine/aports.
