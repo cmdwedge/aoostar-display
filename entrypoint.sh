@@ -9,31 +9,92 @@ SYSINFO_PID=""
 ASTERCTL_PID=""
 CUSTOM_PID=""
 
+RESTART_DELAY_MIN=3
+RESTART_DELAY_MAX=60
+# A service running at least this long is considered stable: the restart delay is reset
+STABLE_SECONDS=60
+
+# Run a command and restart it whenever it exits, with an increasing delay for repeated failures.
+# Must be started in the background. SIGTERM stops the command and the supervisor.
+supervise() {
+    local name="$1"
+    shift
+    local child="" delay=$RESTART_DELAY_MIN started exit_code
+
+    trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true; wait; exit 0' TERM
+
+    while true; do
+        started=$SECONDS
+        "$@" &
+        child=$!
+        exit_code=0
+        wait "$child" || exit_code=$?
+
+        if [ $((SECONDS - started)) -ge "$STABLE_SECONDS" ]; then
+            delay=$RESTART_DELAY_MIN
+        fi
+        log_warn "$name exited with code $exit_code. Restarting in ${delay}s..."
+
+        # sleep in the background, otherwise the shutdown signal is only handled afterwards
+        sleep "$delay" &
+        child=$!
+        wait "$child" || true
+        delay=$((delay * 2))
+        if [ "$delay" -gt "$RESTART_DELAY_MAX" ]; then
+            delay=$RESTART_DELAY_MAX
+        fi
+    done
+}
+
+# Print the USB VID:PID of a serial device in lower case, or nothing if unknown.
+usb_id_of() {
+    local dir
+    dir=$(readlink -f "/sys/class/tty/$(basename "$(readlink -f "$1")")/device" 2>/dev/null) || return 0
+    while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+        if [ -f "$dir/idVendor" ] && [ -f "$dir/idProduct" ]; then
+            echo "$(cat "$dir/idVendor"):$(cat "$dir/idProduct")" | tr 'A-F' 'a-f'
+            return 0
+        fi
+        dir=$(dirname "$dir")
+    done
+}
+
+# Print the display's serial device. Nothing is printed if there's no such device.
+#
+# Other serial devices are only considered if they have the display's USB ID: writing display data to
+# an unrelated device, like a Zigbee stick or a UPS, must be avoided.
+detect_device() {
+    local dev wanted
+    if [ -e "$DEVICE" ]; then
+        echo "$DEVICE"
+        return 0
+    fi
+    wanted=$(echo "$USB_ID" | tr 'A-F' 'a-f')
+    for dev in /dev/ttyACM* /dev/ttyUSB*; do
+        if [ -e "$dev" ] && [ "$(usb_id_of "$dev")" = "$wanted" ]; then
+            echo "$dev"
+            return 0
+        fi
+    done
+}
+
 cleanup() {
+    trap '' TERM INT HUP
     log_info "Received shutdown signal. Stopping services gracefully..."
 
-    # Terminate custom scripts if running
-    if [ -n "$CUSTOM_PID" ] && kill -0 "$CUSTOM_PID" 2>/dev/null; then
-        log_info "Stopping custom sensor script (PID $CUSTOM_PID)..."
-        kill -TERM "$CUSTOM_PID" 2>/dev/null || true
-    fi
+    local pid device
+    for pid in "$CUSTOM_PID" "$SYSINFO_PID" "$ASTERCTL_PID"; do
+        [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+    done
 
-    # Terminate sysinfo provider
-    if [ -n "$SYSINFO_PID" ] && kill -0 "$SYSINFO_PID" 2>/dev/null; then
-        log_info "Stopping aster-sysinfo (PID $SYSINFO_PID)..."
-        kill -TERM "$SYSINFO_PID" 2>/dev/null || true
-    fi
-
-    # Terminate asterctl
-    if [ -n "$ASTERCTL_PID" ] && kill -0 "$ASTERCTL_PID" 2>/dev/null; then
-        log_info "Stopping asterctl (PID $ASTERCTL_PID)..."
-        kill -TERM "$ASTERCTL_PID" 2>/dev/null || true
-    fi
+    # asterctl must have released the serial port before the display can be switched off
+    [ -z "$ASTERCTL_PID" ] || wait "$ASTERCTL_PID" 2>/dev/null || true
 
     # Turn off display backlight on container shutdown if requested
-    if [ "${AUTO_OFF_ON_STOP:-true}" = "true" ] && [ -n "${TARGET_DEVICE:-}" ] && [ -e "${TARGET_DEVICE}" ]; then
+    device=$(detect_device)
+    if [ "${AUTO_OFF_ON_STOP:-true}" = "true" ] && [ -n "$device" ]; then
         log_info "Turning off LCD display backlight..."
-        /usr/local/bin/asterctl --device "$TARGET_DEVICE" --off 2>/dev/null || true
+        /usr/local/bin/asterctl --device "$device" --off 2>/dev/null || true
     fi
 
     log_info "Shutdown complete. Exiting."
@@ -55,7 +116,7 @@ if [ -z "${TZ:-}" ] || [ "${TZ:-}" = "UTC" ]; then
             log_info "Auto-detected host timezone from Unraid (/var/local/emhttp/var.ini): $TZ"
         fi
     elif [ -f /etc/timezone ]; then
-        DETECTED_TZ=$(cat /etc/timezone 2>/dev/null | tr -d '\r\n' || true)
+        DETECTED_TZ=$(tr -d '\r\n' < /etc/timezone 2>/dev/null || true)
         if [ -n "$DETECTED_TZ" ]; then
             export TZ="$DETECTED_TZ"
             log_info "Auto-detected host timezone from /etc/timezone: $TZ"
@@ -73,124 +134,124 @@ fi
 # ------------------------------------------------------------------------------
 mkdir -p /config /tmp/sensors
 
-BUNDLED_ASSET_VERSION="4"
-ASSET_MARKER="/config/.bundled_assets_version"
+DEFAULT_CFG="/app/default-cfg"
+# Checksums of all released versions of the default configuration files
+STOCK_CHECKSUMS="/app/stock-config.sha256"
 
-if [ ! -f /config/monitor.json ]; then
-    log_info "Seeding default configuration templates to /config..."
-    cp -r /app/default-cfg/* /config/ 2>/dev/null || true
-    echo "$BUNDLED_ASSET_VERSION" > "$ASSET_MARKER"
-    chmod -R u+rwX,go+rX /config/ 2>/dev/null || true
-else
-    # Migrate known legacy, pre-v3 Panel 3, pre-v4 (no Docker/VM panels), or pre-v5 (HDD pill fit) monitor.json once (backup to .bak)
-    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "unraid_array_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 345' || ! grep -q "docker_summary" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "storage_hdd\[0\]_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 585'; then
-        log_info "Updating /config/monitor.json to latest panel layout (backup saved to /config/monitor.json.bak)..."
-        cp /config/monitor.json /config/monitor.json.bak
-        cp /app/default-cfg/monitor.json /config/monitor.json
-    fi
+# Check if /config/$1 is an unmodified file of this or any earlier version.
+is_stock_file() {
+    local checksum
+    checksum=$(sha256sum "/config/$1" | cut -d' ' -f1)
+    grep -qxF "$checksum  $1" "$STOCK_CHECKSUMS" 2>/dev/null
+}
 
-    # One-time upgrade of bundled background graphics when container asset version advances;
-    # otherwise only copy missing assets so user-customized images are preserved across reboots.
-    CURRENT_ASSET_VER=$(cat "$ASSET_MARKER" 2>/dev/null || echo "0")
-    if [ "$CURRENT_ASSET_VER" != "$BUNDLED_ASSET_VERSION" ]; then
-        log_info "Updating bundled background assets to version $BUNDLED_ASSET_VERSION..."
-        cp /app/default-cfg/*.jpg /config/ 2>/dev/null || true
-        cp /app/default-cfg/*.png /config/ 2>/dev/null || true
-        echo "$BUNDLED_ASSET_VERSION" > "$ASSET_MARKER"
+# Create or update a bundled file in /config. Customized files are never changed.
+sync_default_file() {
+    local file="$1" src="$DEFAULT_CFG/$1" dst="/config/$1"
+
+    if [ ! -e "$dst" ]; then
+        mkdir -p "$(dirname "$dst")" || true
+        cp "$src" "$dst" || log_warn "Failed to create $dst"
+    elif cmp -s "$src" "$dst"; then
+        return 0
+    elif is_stock_file "$file"; then
+        log_info "Updating $dst to the latest version..."
+        cp "$src" "$dst" || log_warn "Failed to update $dst"
     else
-        for asset in /app/default-cfg/*.jpg /app/default-cfg/*.png; do
-            [ -e "$asset" ] || continue
-            base_name=$(basename "$asset")
-            if [ ! -f "/config/$base_name" ]; then
-                cp "$asset" "/config/$base_name" 2>/dev/null || true
-            fi
-        done
+        # Provide the new layout and mapping for comparison, but not for custom images
+        case "$file" in *.json | *.cfg) ;; *) return 0 ;; esac
+        if ! cmp -s "$src" "$dst.new"; then
+            log_info "Keeping customized $dst. The current default is available as $dst.new"
+            cp "$src" "$dst.new" || log_warn "Failed to create $dst.new"
+        fi
     fi
-fi
+}
 
-# Ensure sensor mappings exist in /config and update if legacy hardcoded mapping found
-if [ ! -d /config/sensor-mapping ]; then
-    mkdir -p /config/sensor-mapping
-    cp -r /app/default-cfg/sensor-mapping/* /config/sensor-mapping/ 2>/dev/null || true
-elif [ -f /config/sensor-mapping/sysinfo-to-aoostar.cfg ] && (grep -q "enp100s0f1np1" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null || ! grep -q "unraid_array_summary" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null || ! grep -q "docker_summary" /config/sensor-mapping/sysinfo-to-aoostar.cfg 2>/dev/null); then
-    log_info "Updating /config/sensor-mapping/sysinfo-to-aoostar.cfg with latest sensor mappings (backup saved to .bak)..."
-    cp /config/sensor-mapping/sysinfo-to-aoostar.cfg /config/sensor-mapping/sysinfo-to-aoostar.cfg.bak
-    cp /app/default-cfg/sensor-mapping/sysinfo-to-aoostar.cfg /config/sensor-mapping/sysinfo-to-aoostar.cfg
-fi
+while IFS= read -r file; do
+    # settings.json is handled below
+    [ "$file" = "settings.json" ] || sync_default_file "$file"
+done < <(find "$DEFAULT_CFG" -type f -printf '%P\n' | sort)
 
-# Ensure settings.json exists in /config (apply initial env var defaults only on first seed
-# so settings saved via the WebUI persist across container restarts)
+# ------------------------------------------------------------------------------
+# Initial settings from environment variables. They are only used to create settings.json: afterwards,
+# the settings saved in the WebUI have precedence.
+# ------------------------------------------------------------------------------
 SETTINGS_FILE="/config/settings.json"
-sanitize_val() { printf '%s' "$1" | tr -cd 'A-Za-z0-9_.:-'; }
+
+# Set a value in the default settings file, which contains one setting per line.
+set_setting() {
+    sed -i -E "s|^([[:space:]]*\"$1\": )[^,]*(,?)\$|\1$2\2|" "$SETTINGS_FILE" \
+        || log_warn "Failed to update $1 in $SETTINGS_FILE"
+}
+
+# Usage: env_<type> <variable name> <settings key>. Invalid values are ignored with a warning.
+invalid_env() { log_warn "Ignoring invalid value '${!1}' of $1, expected $2"; }
+
+env_bool() {
+    case "$(printf '%s' "${!1:-}" | tr '[:upper:]' '[:lower:]')" in
+        "") ;;
+        true | yes | on | 1) set_setting "$2" true ;;
+        false | no | off | 0) set_setting "$2" false ;;
+        *) invalid_env "$1" "true or false" ;;
+    esac
+}
+
+env_number() { # additional parameters: <min> <max>
+    [ -n "${!1:-}" ] || return 0
+    if [[ "${!1}" =~ ^[0-9]{1,6}$ ]] && [ "$((10#${!1}))" -ge "$3" ] && [ "$((10#${!1}))" -le "$4" ]; then
+        set_setting "$2" "$((10#${!1}))"
+    else
+        invalid_env "$1" "a number between $3 and $4"
+    fi
+}
+
+env_text() { # additional parameters: <regex> <description>
+    [ -n "${!1:-}" ] || return 0
+    if [[ "${!1}" =~ ^($3)$ ]]; then
+        set_setting "$2" "\"${!1}\""
+    else
+        invalid_env "$1" "$4"
+    fi
+}
+
+create_settings() {
+    cp "$DEFAULT_CFG/settings.json" "$SETTINGS_FILE" || { log_warn "Failed to create $SETTINGS_FILE"; return 0; }
+
+    TEMP_UNIT=$(printf '%s' "${TEMP_UNIT:-}" | tr 'cf' 'CF')
+    env_number SWITCH_TIME switchTime 1 86400
+    env_number REFRESH_INTERVAL refreshInterval 1 60
+    env_text TEMP_UNIT tempUnit '[CF]' "C or F"
+    env_text NETWORK_INTERFACE interface '[A-Za-z0-9_.:@-]{1,64}' "a network interface name"
+    env_number SENSOR_REFRESH sensorRefreshSeconds 1 300
+    env_number DISK_REFRESH diskRefreshSeconds 1 3600
+    env_bool ENABLE_SMART enableSmart
+    env_bool SLEEP_SCHEDULE_ENABLED sleepScheduleEnabled
+    env_text SLEEP_START_TIME sleepStartTime '([01][0-9]|2[0-3]):[0-5][0-9]' "HH:MM"
+    env_text SLEEP_END_TIME sleepEndTime '([01][0-9]|2[0-3]):[0-5][0-9]' "HH:MM"
+    env_bool SLEEP_ON_STANDBY sleepOnAllDisksStandby
+    env_number STANDBY_DELAY standbyDelaySeconds 0 86400
+}
 
 if [ ! -f "$SETTINGS_FILE" ]; then
-    if [ -f /app/default-cfg/settings.json ]; then
-        log_info "Seeding default settings.json to /config/settings.json..."
-        cp /app/default-cfg/settings.json "$SETTINGS_FILE"
-
-        if [ -n "${SLEEP_SCHEDULE_ENABLED:-}" ]; then
-            val=$(sanitize_val "$SLEEP_SCHEDULE_ENABLED")
-            sed -i "s|\"sleepScheduleEnabled\": [a-z]*|\"sleepScheduleEnabled\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${SLEEP_START_TIME:-}" ]; then
-            val=$(sanitize_val "$SLEEP_START_TIME")
-            sed -i "s|\"sleepStartTime\": \"[^\"]*\"|\"sleepStartTime\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${SLEEP_END_TIME:-}" ]; then
-            val=$(sanitize_val "$SLEEP_END_TIME")
-            sed -i "s|\"sleepEndTime\": \"[^\"]*\"|\"sleepEndTime\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${SLEEP_ON_STANDBY:-}" ]; then
-            val=$(sanitize_val "$SLEEP_ON_STANDBY")
-            sed -i "s|\"sleepOnAllDisksStandby\": [a-z]*|\"sleepOnAllDisksStandby\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${STANDBY_DELAY:-}" ]; then
-            val=$(sanitize_val "$STANDBY_DELAY")
-            sed -i "s|\"standbyDelaySeconds\": [0-9]*|\"standbyDelaySeconds\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${TEMP_UNIT:-}" ]; then
-            val=$(sanitize_val "$TEMP_UNIT")
-            sed -i "s|\"tempUnit\": \"[^\"]*\"|\"tempUnit\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${SWITCH_TIME:-}" ]; then
-            val=$(sanitize_val "$SWITCH_TIME")
-            sed -i "s|\"switchTime\": [0-9]*|\"switchTime\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${REFRESH_INTERVAL:-}" ]; then
-            val=$(sanitize_val "$REFRESH_INTERVAL")
-            sed -i "s|\"refreshInterval\": [0-9]*|\"refreshInterval\": ${val}|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-        if [ -n "${NETWORK_INTERFACE:-}" ]; then
-            val=$(sanitize_val "$NETWORK_INTERFACE")
-            sed -i "s|\"interface\": \"[^\"]*\"|\"interface\": \"${val}\"|g" "$SETTINGS_FILE" 2>/dev/null || true
-        fi
-    fi
+    log_info "Creating $SETTINGS_FILE from the defaults and environment variables..."
+    create_settings
+elif is_stock_file settings.json && ! cmp -s "$DEFAULT_CFG/settings.json" "$SETTINGS_FILE"; then
+    # Earlier versions ignored the environment variables on first start
+    log_info "Updating unmodified $SETTINGS_FILE from the defaults and environment variables..."
+    create_settings
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Detect Display Serial Device
+# 2. Display Serial Device
 # ------------------------------------------------------------------------------
-TARGET_DEVICE="${DEVICE:-/dev/ttyACM0}"
+DEVICE="${DEVICE:-/dev/ttyACM0}"
+USB_ID="${USB_ID:-0416:90A1}"
 
-if [ ! -e "$TARGET_DEVICE" ]; then
-    log_warn "Configured device '$TARGET_DEVICE' not found. Searching for available USB serial devices..."
-    
-    DETECTED_DEVICE=""
-    for dev in /dev/ttyACM* /dev/ttyUSB*; do
-        if [ -e "$dev" ]; then
-            DETECTED_DEVICE="$dev"
-            break
-        fi
-    done
-
-    if [ -n "$DETECTED_DEVICE" ]; then
-        TARGET_DEVICE="$DETECTED_DEVICE"
-        log_info "Auto-detected serial device: $TARGET_DEVICE"
-    else
-        log_warn "No /dev/ttyACM* or /dev/ttyUSB* device found!"
-        log_warn "Ensure you passed the device to docker (e.g. '--device=/dev/ttyACM0')."
-        log_warn "Will attempt fallback to USB VID:PID '${USB_ID:-0416:90A1}'..."
-    fi
+DETECTED_USB_ID=""
+[ ! -e "$DEVICE" ] || DETECTED_USB_ID=$(usb_id_of "$DEVICE")
+if [ -n "$DETECTED_USB_ID" ] && [ "$DETECTED_USB_ID" != "$(echo "$USB_ID" | tr 'A-F' 'a-f')" ]; then
+    log_warn "$DEVICE has USB ID $DETECTED_USB_ID, but the display is expected to have $USB_ID."
+    log_warn "Please verify the DEVICE setting: this might not be the display."
 fi
 
 # ------------------------------------------------------------------------------
@@ -200,31 +261,12 @@ SENSOR_FILE="/tmp/sensors/values.txt"
 touch "$SENSOR_FILE"
 
 if [ "${ENABLE_SYSINFO:-true}" = "true" ]; then
-    SYSINFO_ARGS=("--out" "$SENSOR_FILE" "--refresh" "${SENSOR_REFRESH:-2}")
-
-    if [ -n "${DISK_REFRESH:-}" ] && [ "${DISK_REFRESH}" -gt 0 ] 2>/dev/null; then
-        SYSINFO_ARGS+=("--disk-refresh" "$DISK_REFRESH")
-    fi
-
-    if [ "${ENABLE_SMART:-false}" = "true" ]; then
-        SYSINFO_ARGS+=("--smartctl")
-    fi
-
-    if [ -f "$SETTINGS_FILE" ]; then
-        SYSINFO_ARGS+=("--settings" "$SETTINGS_FILE")
-    else
-        if [ -n "${NETWORK_INTERFACE:-}" ]; then
-            SYSINFO_ARGS+=("--network-interface" "$NETWORK_INTERFACE")
-        fi
-        if [ -n "${TEMP_UNIT:-}" ]; then
-            SYSINFO_ARGS+=("--temp-unit" "$TEMP_UNIT")
-        fi
-    fi
+    # The refresh intervals are only defaults, the values in settings.json have precedence
+    SYSINFO_ARGS=("--out" "$SENSOR_FILE" "--refresh" "2" "--disk-refresh" "10" "--settings" "$SETTINGS_FILE")
 
     log_info "Starting aster-sysinfo metrics collector (${SYSINFO_ARGS[*]})..."
-    /usr/local/bin/aster-sysinfo "${SYSINFO_ARGS[@]}" &
+    supervise aster-sysinfo /usr/local/bin/aster-sysinfo "${SYSINFO_ARGS[@]}" &
     SYSINFO_PID=$!
-    log_info "aster-sysinfo started with PID $SYSINFO_PID"
 fi
 
 # ------------------------------------------------------------------------------
@@ -234,6 +276,8 @@ if [ -x "/config/custom_sensors.sh" ]; then
     log_info "Found custom sensor script /config/custom_sensors.sh. Starting..."
     /config/custom_sensors.sh "$SENSOR_FILE" &
     CUSTOM_PID=$!
+elif [ -e "/config/custom_sensors.sh" ]; then
+    log_warn "Ignoring /config/custom_sensors.sh: the file is not executable (chmod +x)."
 fi
 
 # ------------------------------------------------------------------------------
@@ -259,35 +303,24 @@ ASTERCTL_ARGS=(
     "--font-dir" "/app/fonts"
     "--sensor-path" "/tmp/sensors"
     "--sensor-mapping" "$MAPPING_FILE"
+    "--settings" "$SETTINGS_FILE"
 )
 
-if [ -f "$SETTINGS_FILE" ]; then
-    ASTERCTL_ARGS+=("--settings" "$SETTINGS_FILE")
-fi
-
-if [ -e "$TARGET_DEVICE" ]; then
-    ASTERCTL_ARGS+=("--device" "$TARGET_DEVICE")
-elif [ -n "${USB_ID:-}" ]; then
-    ASTERCTL_ARGS+=("--usb" "$USB_ID")
-fi
+# Runs in its own process. The device is detected on every start: the name may change after a reconnect.
+run_asterctl() {
+    local device
+    device=$(detect_device)
+    if [ -n "$device" ]; then
+        log_info "Starting asterctl display daemon on $device..."
+        exec /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" --device "$device"
+    fi
+    log_warn "Display device '$DEVICE' not found. Ensure it is passed to the container (e.g. '--device=/dev/ttyACM0')."
+    log_info "Starting asterctl display daemon with USB device lookup $USB_ID..."
+    exec /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" --usb "$USB_ID"
+}
 
 log_info "Launching asterctl with arguments: ${ASTERCTL_ARGS[*]}"
+supervise asterctl run_asterctl &
+ASTERCTL_PID=$!
 
-# Supervisor loop to keep running and recover from transient disconnects
-while true; do
-    log_info "Starting asterctl display daemon..."
-    /usr/local/bin/asterctl "${ASTERCTL_ARGS[@]}" &
-    ASTERCTL_PID=$!
-
-    # Wait for asterctl process without losing its real exit code under set -e
-    if wait "$ASTERCTL_PID"; then
-        EXIT_CODE=0
-    else
-        EXIT_CODE=$?
-    fi
-
-    log_warn "asterctl process exited with code $EXIT_CODE."
-    
-    # Sleep 3 seconds before attempting restart
-    sleep 3
-done
+wait "$ASTERCTL_PID"

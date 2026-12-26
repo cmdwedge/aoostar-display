@@ -18,7 +18,7 @@
   },
   "sensors": {
     "sensorRefreshSeconds": 2,
-    "diskRefreshSeconds": 60,
+    "diskRefreshSeconds": 10,
     "enableSmart": false
   },
   "power": {
