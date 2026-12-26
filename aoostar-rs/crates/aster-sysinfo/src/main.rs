@@ -1529,7 +1529,12 @@ fn get_fallback_motherboard_temp() -> Option<f32> {
     None
 }
 
-/// Format disk usage compactly to fit within sensor pill widths (e.g. "11.2T/16T" or "226G/2T")
+/// Format disk usage compactly using pill-width abbreviations so values never overflow LCD pills.
+/// Examples:
+/// - `11.0 TiB / 15 TiB` -> `"11T/15T"` (drops decimal at >=10T to save width)
+/// - `7.5 TiB / 15 TiB`  -> `"7.5T/15T"`
+/// - `248 GiB / 2 TiB`   -> `"248G/2T"`
+/// - `71 GiB / 4 TiB`    -> `"71G/4T"`
 pub fn format_disk_summary(used_bytes: u64, size_bytes: u64) -> String {
     const TB: f64 = 1_099_511_627_776.0;
     const GB: f64 = 1_073_741_824.0;
@@ -1540,7 +1545,9 @@ pub fn format_disk_summary(used_bytes: u64, size_bytes: u64) -> String {
     let used_gb = used_bytes as f64 / GB;
 
     if total_tb >= 1.0 {
-        if used_tb >= 1.0 {
+        if used_tb >= 10.0 {
+            format!("{:.0}T/{:.0}T", used_tb.round(), total_tb.round())
+        } else if used_tb >= 1.0 {
             format!("{:.1}T/{:.0}T", used_tb, total_tb.round())
         } else {
             format!("{:.0}G/{:.0}T", used_gb.round(), total_tb.round())
@@ -1548,11 +1555,11 @@ pub fn format_disk_summary(used_bytes: u64, size_bytes: u64) -> String {
     } else if total_gb >= 1.0 {
         format!("{:.0}G/{:.0}G", used_gb.round(), total_gb.round())
     } else {
-        format!("{:.0} MB", used_bytes as f64 / 1_048_576.0)
+        format!("{:.0}M", used_bytes as f64 / 1_048_576.0)
     }
 }
 
-/// Format parity disk size compactly (e.g. "Parity 15T" or "Parity 500G")
+/// Format parity disk size compactly so it fits inside the HDD1 pill (e.g. "P:15T" or "P:500G").
 pub fn format_parity_summary(size_bytes: u64) -> String {
     const TB: f64 = 1_099_511_627_776.0;
     const GB: f64 = 1_073_741_824.0;
@@ -1561,11 +1568,11 @@ pub fn format_parity_summary(size_bytes: u64) -> String {
     let total_gb = size_bytes as f64 / GB;
 
     if total_tb >= 1.0 {
-        format!("Parity {:.0}T", total_tb.round())
+        format!("P:{:.0}T", total_tb.round())
     } else if total_gb >= 1.0 {
-        format!("Parity {:.0}G", total_gb.round())
+        format!("P:{:.0}G", total_gb.round())
     } else {
-        format!("Parity {:.0}M", size_bytes as f64 / 1_048_576.0)
+        format!("P:{:.0}M", size_bytes as f64 / 1_048_576.0)
     }
 }
 
@@ -2234,10 +2241,15 @@ mod tests {
 
     #[test]
     fn test_format_disk_summary() {
-        // 11.2 TB on 16 TB drive
+        // 11.2 TB on 16 TB drive -> drops decimal at >=10T to fit pill cleanly
         let used_tb = (11.2 * 1_099_511_627_776.0) as u64;
         let size_16t = 16 * 1_099_511_627_776;
-        assert_eq!(format_disk_summary(used_tb, size_16t), "11.2T/16T");
+        assert_eq!(format_disk_summary(used_tb, size_16t), "11T/16T");
+
+        // 7.5 TB on 15 TB drive -> keeps 1 decimal under 10T
+        let used_75 = (7.5 * 1_099_511_627_776.0) as u64;
+        let size_15t = 15 * 1_099_511_627_776;
+        assert_eq!(format_disk_summary(used_75, size_15t), "7.5T/15T");
 
         // 76.6 GB on 4 TB drive
         let used_gb = (76.6 * 1_073_741_824.0) as u64;
@@ -2249,9 +2261,9 @@ mod tests {
         let size_2t = 2 * 1_099_511_627_776;
         assert_eq!(format_disk_summary(used_226g, size_2t), "226G/2T");
 
-        // Parity drive formatting (16 TB decimal = ~14.55 TiB -> "Parity 15T")
+        // Parity drive formatting (16 TB decimal = ~14.55 TiB -> "P:15T")
         let parity_16tb_decimal = 16_000_000_000_000_u64;
-        assert_eq!(format_parity_summary(parity_16tb_decimal), "Parity 15T");
+        assert_eq!(format_parity_summary(parity_16tb_decimal), "P:15T");
     }
 
     #[test]

@@ -7,6 +7,8 @@
 use crate::cfg::Settings;
 use crate::web_assets::INDEX_HTML;
 use log::{error, info, warn};
+
+const AOOSTAR_LOGO_PNG: &[u8] = include_bytes!("aoostar_logo.png");
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -75,6 +77,14 @@ pub fn start_web_server(config: WebServerConfig) {
                 (&tiny_http::Method::Get, "/") => {
                     let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
                     let response = Response::from_string(INDEX_HTML).with_header(header);
+                    let _ = request.respond(response);
+                }
+                (&tiny_http::Method::Get, "/api/logo.png") => {
+                    let header = Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap();
+                    let cache = Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=86400"[..]).unwrap();
+                    let response = Response::from_data(AOOSTAR_LOGO_PNG.to_vec())
+                        .with_header(header)
+                        .with_header(cache);
                     let _ = request.respond(response);
                 }
                 (&tiny_http::Method::Get, "/api/preview") => {

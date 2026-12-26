@@ -4,6 +4,8 @@
     "switchTime": 30,
     "refreshInterval": 1,
     "tempUnit": "C",
+    "dateFormat": "DD/MM",
+    "timeFormat": "24h",
     "activePanels": [
       1,
       2,

@@ -54,6 +54,55 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       border-radius: var(--radius);
       backdrop-filter: blur(12px);
     }
+    .brand-logo {
+      height: 22px;
+      width: auto;
+      display: block;
+    }
+    .brand-divider {
+      width: 1px;
+      height: 26px;
+      background: var(--card-border);
+    }
+    .time-picker-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .time-picker-row select {
+      padding: 8px 6px;
+      text-align: center;
+    }
+    .time-colon {
+      color: var(--text-muted);
+      font-weight: 700;
+    }
+    .abbrev-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .abbrev-table th, .abbrev-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--card-border);
+    }
+    .abbrev-table th {
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .abbrev-table code {
+      color: var(--cyan);
+      font-weight: 700;
+    }
+    .section-heading {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: var(--text-muted);
+      font-weight: 700;
+      margin: 24px 0 12px 4px;
+    }
     .brand {
       display: flex;
       align-items: center;
@@ -428,7 +477,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
   <div class="container">
     <header>
       <div class="brand">
-        <span class="logo-badge">AOOSTAR</span>
+        <img src="/api/logo.png" alt="AOOSTAR" class="brand-logo">
+        <span class="brand-divider"></span>
         <div>
           <h1>WTR Max LCD Manager</h1>
           <p class="hint">Front Panel Monitor & Power Controller</p>
@@ -475,9 +525,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     <!-- Settings Forms -->
     <form id="settings-form" onsubmit="saveSettings(event)">
       <div class="grid">
-        <!-- Display & Rotation Card -->
+        <!-- Global Panel Settings Card -->
         <div class="card">
-          <div class="card-title">Panel & Rotation Settings</div>
+          <div class="card-title">Global Panel Settings</div>
           
           <div class="form-group">
             <label>Active Panels</label>
@@ -515,14 +565,112 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <p class="hint">Seconds each active panel stays on screen before rotating.</p>
           </div>
 
-          <div class="form-group">
-            <label>Temperature Unit</label>
-            <select id="temp-unit">
-              <option value="C">Celsius (&deg;C)</option>
-              <option value="F">Fahrenheit (&deg;F)</option>
-            </select>
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px;">
+            <div class="form-group">
+              <label for="temp-unit">Temperature Unit</label>
+              <select id="temp-unit">
+                <option value="C">Celsius (&deg;C)</option>
+                <option value="F">Fahrenheit (&deg;F)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="time-format">Time Format</label>
+              <select id="time-format" onchange="onTimeFormatChanged()">
+                <option value="24h">24-hour (14:35)</option>
+                <option value="24h_sec">24-hour + sec (14:35:09)</option>
+                <option value="12h">12-hour (2:35 PM)</option>
+              </select>
+            </div>
           </div>
 
+          <div class="form-group">
+            <label for="date-format">Date Format</label>
+            <select id="date-format">
+              <option value="DD/MM">DD/MM (26/12)</option>
+              <option value="MM/DD">MM/DD (12/26)</option>
+              <option value="DD/MM/YY">DD/MM/YY (26/12/26)</option>
+              <option value="MM/DD/YY">MM/DD/YY (12/26/26)</option>
+              <option value="YYYY-MM-DD">YYYY-MM-DD (2026-12-26)</option>
+              <option value="DD MMM">DD MMM (26 Dec)</option>
+            </select>
+            <p class="hint">Applies to Panel 1 and syncs Night Mode sleep/wake pickers to 12h or 24h.</p>
+          </div>
+        </div>
+
+        <!-- Power Management Card -->
+        <div class="card">
+          <div class="card-title">Screen Power &amp; Sleep Management</div>
+
+          <div class="form-group">
+            <div class="form-row">
+              <label for="sleep-schedule">Night Mode / Sleep Schedule</label>
+              <label class="toggle-switch">
+                <input type="checkbox" id="sleep-schedule">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <p class="hint" id="sleep-format-hint">Turn off LCD backlight during overnight hours (24-hour).</p>
+            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-top:8px;">
+              <div>
+                <label class="hint">Sleep At</label>
+                <div class="time-picker-row">
+                  <select id="sleep-start-h"></select>
+                  <span class="time-colon">:</span>
+                  <select id="sleep-start-m"></select>
+                  <select id="sleep-start-ampm" style="display:none;"><option value="AM">AM</option><option value="PM">PM</option></select>
+                </div>
+              </div>
+              <div>
+                <label class="hint">Wake At</label>
+                <div class="time-picker-row">
+                  <select id="sleep-end-h"></select>
+                  <span class="time-colon">:</span>
+                  <select id="sleep-end-m"></select>
+                  <select id="sleep-end-ampm" style="display:none;"><option value="AM">AM</option><option value="PM">PM</option></select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-group" style="margin-top:12px;">
+            <div class="form-row">
+              <label for="sleep-standby">Sleep on HDD Spindown</label>
+              <label class="toggle-switch">
+                <input type="checkbox" id="sleep-standby">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <p class="hint">Turn off LCD backlight when all array drives are in Standby.</p>
+            <div class="form-row" style="margin-top:8px;">
+              <span class="hint">Delay before sleeping:</span>
+              <span id="standby-delay-val" style="color:var(--orange); font-weight:700;">5 min</span>
+            </div>
+            <input type="range" id="standby-delay" min="60" max="1800" step="60" value="300" oninput="document.getElementById('standby-delay-val').textContent = (this.value / 60) + ' min'">
+          </div>
+
+          <div class="form-group" style="margin-top:12px;">
+            <label class="checkbox-item">
+              <input type="checkbox" id="wake-disk" checked>
+              <div><strong>Wake on Disk Activity</strong>: Instantly wake screen when any disk spins up</div>
+            </label>
+            <label class="checkbox-item" style="margin-top:8px;">
+              <input type="checkbox" id="wake-net">
+              <div><strong>Wake on Network Activity</strong>: Keep awake during heavy transfers</div>
+            </label>
+            <div class="form-row" style="margin-top:6px;">
+              <span class="hint">Network wake threshold:</span>
+              <span id="net-wake-mb-val" style="color:var(--cyan); font-weight:700;">5 MB/s</span>
+            </div>
+            <input type="range" id="net-wake-mb" min="1" max="100" step="1" value="5" oninput="document.getElementById('net-wake-mb-val').textContent = this.value + ' MB/s'">
+          </div>
+        </div>
+      </div>
+
+      <div class="section-heading">Per-Panel Settings</div>
+      <div class="grid">
+        <!-- Panel 1 Card -->
+        <div class="card">
+          <div class="card-title">Panel 1 &mdash; System Overview</div>
           <div class="form-group">
             <label>Network Interface</label>
             <div class="radio-group">
@@ -556,74 +704,61 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- Power Management Card -->
+        <!-- Panel 2 Card -->
         <div class="card">
-          <div class="card-title">Screen Power & Sleep Management</div>
-
+          <div class="card-title">Panel 2 &mdash; Drive Temperatures</div>
           <div class="form-group">
             <div class="form-row">
-              <label for="sleep-schedule">Night Mode / Sleep Schedule</label>
+              <label for="enable-smart">Enable SMART Fallback Polling</label>
               <label class="toggle-switch">
-                <input type="checkbox" id="sleep-schedule">
+                <input type="checkbox" id="enable-smart">
                 <span class="slider"></span>
               </label>
             </div>
-            <p class="hint">Turn off LCD backlight during overnight hours.</p>
-            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-top:8px;">
-              <div>
-                <label class="hint" for="sleep-start">Sleep At (HH:MM)</label>
-                <input type="time" id="sleep-start" value="23:00">
-              </div>
-              <div>
-                <label class="hint" for="sleep-end">Wake At (HH:MM)</label>
-                <input type="time" id="sleep-end" value="07:00">
-              </div>
-            </div>
+            <p class="hint">Runs <code>smartctl -n standby</code> on active array drives when Unraid reports <code>*</code>. Never wakes sleeping disks.</p>
           </div>
-
-          <div class="form-group" style="margin-top:12px;">
+          <div class="form-group">
             <div class="form-row">
-              <label for="sleep-standby">Sleep on HDD Spindown</label>
-              <label class="toggle-switch">
-                <input type="checkbox" id="sleep-standby">
-                <span class="slider"></span>
-              </label>
+              <label for="disk-refresh">Disk Refresh Interval</label>
+              <span id="disk-refresh-val" style="color:var(--cyan); font-weight:700;">60s</span>
             </div>
-            <p class="hint">Turn off LCD backlight when all array drives are in Standby.</p>
-            <div class="form-row" style="margin-top:8px;">
-              <span class="hint">Delay before sleeping:</span>
-              <span id="standby-delay-val" style="color:var(--orange); font-weight:700;">5 min</span>
-            </div>
-            <input type="range" id="standby-delay" min="60" max="1800" step="60" value="300" oninput="document.getElementById('standby-delay-val').textContent = (this.value / 60) + ' min'">
-          </div>
-
-          <div class="form-group" style="margin-top:12px;">
-            <label class="checkbox-item">
-              <input type="checkbox" id="wake-disk" checked>
-              <div><strong>Wake on Disk Activity</strong>: Instantly wake screen when any disk spins up</div>
-            </label>
-            <label class="checkbox-item" style="margin-top:8px;">
-              <input type="checkbox" id="wake-net">
-              <div><strong>Wake on Network Activity</strong>: Keep awake during heavy file transfers (&gt; 5MB/s)</div>
-            </label>
+            <input type="range" id="disk-refresh" min="10" max="300" step="10" value="60" oninput="document.getElementById('disk-refresh-val').textContent = this.value + 's'">
+            <p class="hint">Seconds between reading Unraid <code>disks.ini</code> for temps and capacity (applies on restart).</p>
           </div>
         </div>
-      </div>
 
-      <!-- Watchlists Card Grid (Panels 4 & 5) -->
-      <div class="grid" style="margin-top:24px;">
+        <!-- Panel 3 Card -->
+        <div class="card">
+          <div class="card-title">Panel 3 &mdash; Storage Capacities</div>
+          <p class="hint">Compact pill abbreviations prevent text from overflowing the fixed LCD HDD slots:</p>
+          <table class="abbrev-table">
+            <thead>
+              <tr><th>Condition</th><th>Format</th><th>Example</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Parity drive</td><td><code>P:&lt;size&gt;</code></td><td><code>P:15T</code></td></tr>
+              <tr><td>&ge; 10 TB used</td><td>Drop decimal</td><td><code>11T/15T</code></td></tr>
+              <tr><td>1&ndash;9.9 TB used</td><td>1 decimal</td><td><code>7.5T/15T</code></td></tr>
+              <tr><td>&lt; 1 TB used on TB drive</td><td>GB / TB</td><td><code>71G/4T</code></td></tr>
+              <tr><td>GB-sized drive</td><td>GB / GB</td><td><code>420G/500G</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Panel 4 Card -->
         <div class="card">
           <div class="card-title" style="justify-content:space-between;">
-            <span>Docker Watchlist (Panel 4)</span>
+            <span>Panel 4 &mdash; Docker Watchlist</span>
             <span class="active-iface-tag" id="docker-pin-count">0 / 8 pinned</span>
           </div>
           <p class="hint">Pin up to 8 containers for the front LCD. Leave empty to show running containers A&ndash;Z. Any crashed or unhealthy container always surfaces automatically.</p>
           <div id="docker-watchlist" class="watchlist-empty">Waiting for Docker socket (mount <code>/var/run/docker.sock:ro</code>)...</div>
         </div>
 
+        <!-- Panel 5 Card -->
         <div class="card">
           <div class="card-title" style="justify-content:space-between;">
-            <span>VM Watchlist (Panel 5)</span>
+            <span>Panel 5 &mdash; VM Watchlist</span>
             <span class="active-iface-tag" id="vm-pin-count">0 / 8 pinned</span>
           </div>
           <p class="hint">Pin up to 8 virtual machines for the front LCD. Leave empty to show running/paused VMs first, then A&ndash;Z.</p>
@@ -652,6 +787,74 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     let lastVmListKey = null;
     let pinnedContainers = [];
     let pinnedVms = [];
+
+    function pad2(n) { return String(n).padStart(2, '0'); }
+
+    function populateTimePicker(prefix, hhmm24, is12h) {
+      const hSel = document.getElementById(prefix + '-h');
+      const mSel = document.getElementById(prefix + '-m');
+      const apSel = document.getElementById(prefix + '-ampm');
+
+      const parts = (hhmm24 || '00:00').split(':');
+      const h24 = parseInt(parts[0], 10) || 0;
+      const m = parseInt(parts[1], 10) || 0;
+
+      hSel.innerHTML = '';
+      if (is12h) {
+        for (let h = 1; h <= 12; h++) {
+          const opt = document.createElement('option');
+          opt.value = h;
+          opt.textContent = pad2(h);
+          hSel.appendChild(opt);
+        }
+        apSel.style.display = 'block';
+        const isPm = h24 >= 12;
+        const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+        hSel.value = h12;
+        apSel.value = isPm ? 'PM' : 'AM';
+      } else {
+        for (let h = 0; h < 24; h++) {
+          const opt = document.createElement('option');
+          opt.value = h;
+          opt.textContent = pad2(h);
+          hSel.appendChild(opt);
+        }
+        apSel.style.display = 'none';
+        hSel.value = h24;
+      }
+
+      mSel.innerHTML = '';
+      for (let mm = 0; mm < 60; mm++) {
+        const opt = document.createElement('option');
+        opt.value = mm;
+        opt.textContent = pad2(mm);
+        mSel.appendChild(opt);
+      }
+      mSel.value = m;
+    }
+
+    function readTimePicker24(prefix, is12h) {
+      let h = parseInt(document.getElementById(prefix + '-h').value, 10) || 0;
+      const m = parseInt(document.getElementById(prefix + '-m').value, 10) || 0;
+      if (is12h) {
+        const ampm = document.getElementById(prefix + '-ampm').value;
+        if (ampm === 'PM' && h < 12) h += 12;
+        if (ampm === 'AM' && h === 12) h = 0;
+      }
+      return pad2(h) + ':' + pad2(m);
+    }
+
+    let pickerIs12h = false;
+    function onTimeFormatChanged() {
+      const start24 = readTimePicker24('sleep-start', pickerIs12h);
+      const end24 = readTimePicker24('sleep-end', pickerIs12h);
+      pickerIs12h = document.getElementById('time-format').value === '12h';
+      populateTimePicker('sleep-start', start24, pickerIs12h);
+      populateTimePicker('sleep-end', end24, pickerIs12h);
+      document.getElementById('sleep-format-hint').textContent = pickerIs12h
+        ? 'Turn off LCD backlight during overnight hours (12-hour).'
+        : 'Turn off LCD backlight during overnight hours (24-hour).';
+    }
 
     function renderWatchlist(containerId, countId, allNames, pinnedArr, onChange, emptyMsg) {
       const box = document.getElementById(containerId);
@@ -845,6 +1048,12 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         document.getElementById('switch-time').value = g.switchTime || 30;
         document.getElementById('switch-time-val').textContent = (g.switchTime || 30) + 's';
         document.getElementById('temp-unit').value = g.tempUnit || 'C';
+        document.getElementById('date-format').value = g.dateFormat || 'DD/MM';
+        document.getElementById('time-format').value = g.timeFormat || '24h';
+        pickerIs12h = (g.timeFormat || '24h') === '12h';
+        document.getElementById('sleep-format-hint').textContent = pickerIs12h
+          ? 'Turn off LCD backlight during overnight hours (12-hour).'
+          : 'Turn off LCD backlight during overnight hours (24-hour).';
 
         const savedIface = (n.interface || 'auto').trim();
         if (!savedIface || savedIface === 'auto') {
@@ -874,9 +1083,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         document.getElementById('docker-pin-count').textContent = pinnedContainers.length + ' / 8 pinned';
         document.getElementById('vm-pin-count').textContent = pinnedVms.length + ' / 8 pinned';
 
+        const sObj = currentSettings.sensors || {};
+        document.getElementById('enable-smart').checked = !!sObj.enableSmart;
+        document.getElementById('disk-refresh').value = sObj.diskRefreshSeconds || 60;
+        document.getElementById('disk-refresh-val').textContent = (sObj.diskRefreshSeconds || 60) + 's';
+
         document.getElementById('sleep-schedule').checked = !!p.sleepScheduleEnabled;
-        document.getElementById('sleep-start').value = p.sleepStartTime || '23:00';
-        document.getElementById('sleep-end').value = p.sleepEndTime || '07:00';
+        populateTimePicker('sleep-start', p.sleepStartTime || '23:00', pickerIs12h);
+        populateTimePicker('sleep-end', p.sleepEndTime || '07:00', pickerIs12h);
 
         document.getElementById('sleep-standby').checked = !!p.sleepOnAllDisksStandby;
         document.getElementById('standby-delay').value = p.standbyDelaySeconds || 300;
@@ -884,6 +1098,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
         document.getElementById('wake-disk').checked = p.wakeOnDiskActivity !== false;
         document.getElementById('wake-net').checked = !!p.wakeOnNetworkActivity;
+        const wakeMb = Math.max(1, Math.round((p.networkWakeThresholdBytes || 5242880) / 1048576));
+        document.getElementById('net-wake-mb').value = wakeMb;
+        document.getElementById('net-wake-mb-val').textContent = wakeMb + ' MB/s';
       } catch (e) {
         console.error("Settings load failed", e);
       }
@@ -905,6 +1122,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           switchTime: parseInt(document.getElementById('switch-time').value, 10),
           refreshInterval: currentSettings.general?.refreshInterval || 1,
           tempUnit: document.getElementById('temp-unit').value,
+          dateFormat: document.getElementById('date-format').value,
+          timeFormat: document.getElementById('time-format').value,
           activePanels: activePanels
         },
         network: {
@@ -914,18 +1133,18 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         },
         power: {
           sleepScheduleEnabled: document.getElementById('sleep-schedule').checked,
-          sleepStartTime: document.getElementById('sleep-start').value,
-          sleepEndTime: document.getElementById('sleep-end').value,
+          sleepStartTime: readTimePicker24('sleep-start', pickerIs12h),
+          sleepEndTime: readTimePicker24('sleep-end', pickerIs12h),
           sleepOnAllDisksStandby: document.getElementById('sleep-standby').checked,
           standbyDelaySeconds: parseInt(document.getElementById('standby-delay').value, 10),
           wakeOnDiskActivity: document.getElementById('wake-disk').checked,
           wakeOnNetworkActivity: document.getElementById('wake-net').checked,
-          networkWakeThresholdBytes: currentSettings.power?.networkWakeThresholdBytes || 5242880
+          networkWakeThresholdBytes: parseInt(document.getElementById('net-wake-mb').value, 10) * 1048576
         },
-        sensors: currentSettings.sensors || {
-          sensorRefreshSeconds: 2,
-          diskRefreshSeconds: 60,
-          enableSmart: false
+        sensors: {
+          sensorRefreshSeconds: currentSettings.sensors?.sensorRefreshSeconds || 2,
+          diskRefreshSeconds: parseInt(document.getElementById('disk-refresh').value, 10),
+          enableSmart: document.getElementById('enable-smart').checked
         },
         docker: {
           pinnedContainers: pinnedContainers.slice(0, 8)

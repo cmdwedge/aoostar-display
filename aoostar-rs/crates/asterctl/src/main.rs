@@ -481,8 +481,18 @@ fn run_sensor_panel<B: Into<PathBuf>>(
                 is_sleeping_flag.store(false, Ordering::Relaxed);
             }
 
-            update_panel(screen, &mut renderer, panel, &values, &latest_frame)?;
+            // Override DATE_m_d_h_m_2 with the user's chosen global date & time format
+            let mut render_values = values.clone();
             drop(values);
+            let now_dt = chrono::Local::now();
+            let formatted_dt = cfg::format_display_datetime(
+                &now_dt,
+                &settings.general.date_format,
+                &settings.general.time_format,
+            );
+            render_values.insert("DATE_m_d_h_m_2".to_string(), formatted_dt);
+
+            update_panel(screen, &mut renderer, panel, &render_values, &latest_frame)?;
 
             let elapsed = upd_start_time.elapsed();
             if refresh > elapsed {

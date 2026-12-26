@@ -82,9 +82,9 @@ if [ ! -f /config/monitor.json ]; then
     echo "$BUNDLED_ASSET_VERSION" > "$ASSET_MARKER"
     chmod -R u+rwX,go+rX /config/ 2>/dev/null || true
 else
-    # Migrate known legacy, pre-v3 Panel 3, or pre-v4 (no Docker/VM panels) monitor.json once (backup to .bak)
-    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "unraid_array_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 345' || ! grep -q "docker_summary" /config/monitor.json 2>/dev/null; then
-        log_info "Updating /config/monitor.json to include Docker & VM panels (backup saved to /config/monitor.json.bak)..."
+    # Migrate known legacy, pre-v3 Panel 3, pre-v4 (no Docker/VM panels), or pre-v5 (HDD pill fit) monitor.json once (backup to .bak)
+    if grep -q "CPU温度" /config/monitor.json 2>/dev/null || grep -q "RAM Temperature" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "unraid_array_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 345' || ! grep -q "docker_summary" /config/monitor.json 2>/dev/null || grep -A 5 '"label": "storage_hdd\[0\]_summary"' /config/monitor.json 2>/dev/null | grep -q '"x": 585'; then
+        log_info "Updating /config/monitor.json to latest panel layout (backup saved to /config/monitor.json.bak)..."
         cp /config/monitor.json /config/monitor.json.bak
         cp /app/default-cfg/monitor.json /config/monitor.json
     fi

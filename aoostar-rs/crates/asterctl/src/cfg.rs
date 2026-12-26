@@ -684,6 +684,10 @@ pub struct GeneralSettings {
     pub refresh_interval: u32,
     #[serde(default = "default_temp_unit")]
     pub temp_unit: String,
+    #[serde(default = "default_date_format")]
+    pub date_format: String,
+    #[serde(default = "default_time_format")]
+    pub time_format: String,
     #[serde(default = "default_active_panels")]
     pub active_panels: Vec<u32>,
 }
@@ -695,6 +699,8 @@ impl Default for GeneralSettings {
             switch_time: default_switch_time(),
             refresh_interval: default_refresh_interval(),
             temp_unit: default_temp_unit(),
+            date_format: default_date_format(),
+            time_format: default_time_format(),
             active_panels: default_active_panels(),
         }
     }
@@ -776,7 +782,33 @@ fn default_web_port() -> u16 { 8744 }
 fn default_switch_time() -> u32 { 30 }
 fn default_refresh_interval() -> u32 { 1 }
 fn default_temp_unit() -> String { "C".to_string() }
+fn default_date_format() -> String { "DD/MM".to_string() }
+fn default_time_format() -> String { "24h".to_string() }
 fn default_active_panels() -> Vec<u32> { vec![1, 2, 3, 4] }
+
+/// Format the current local date and time for Panel 1 using the global settings dropdowns.
+pub fn format_display_datetime(
+    now: &chrono::DateTime<chrono::Local>,
+    date_format: &str,
+    time_format: &str,
+) -> String {
+    let date_part = match date_format {
+        "DD/MM/YY" => now.format("%d/%m/%y").to_string(),
+        "MM/DD/YY" => now.format("%m/%d/%y").to_string(),
+        "YYYY-MM-DD" => now.format("%Y-%m-%d").to_string(),
+        "DD MMM" => now.format("%d %b").to_string(),
+        "MM/DD" => now.format("%m/%d").to_string(),
+        _ => now.format("%d/%m").to_string(), // "DD/MM" default
+    };
+
+    let time_part = match time_format {
+        "12h" => now.format("%-I:%M %p").to_string(),
+        "24h_sec" => now.format("%H:%M:%S").to_string(),
+        _ => now.format("%H:%M").to_string(), // "24h" default
+    };
+
+    format!("{date_part}  {time_part}")
+}
 fn default_interface() -> String { "auto".to_string() }
 fn default_sensor_refresh() -> u16 { 2 }
 fn default_disk_refresh() -> u16 { 60 }
@@ -885,6 +917,17 @@ mod tests {
         cfg.active_panels = vec![2];
         assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 2);
         assert_eq!(cfg.get_next_active_panel_with_id().unwrap().0, 2);
+    }
+
+    #[test]
+    fn test_format_display_datetime() {
+        use chrono::TimeZone;
+        let dt = chrono::Local.with_ymd_and_hms(2026, 12, 26, 14, 5, 9).unwrap();
+        assert_eq!(format_display_datetime(&dt, "DD/MM", "24h"), "26/12  14:05");
+        assert_eq!(format_display_datetime(&dt, "MM/DD/YY", "24h"), "12/26/26  14:05");
+        assert_eq!(format_display_datetime(&dt, "DD/MM/YY", "12h"), "26/12/26  2:05 PM");
+        assert_eq!(format_display_datetime(&dt, "YYYY-MM-DD", "24h_sec"), "2026-12-26  14:05:09");
+        assert_eq!(format_display_datetime(&dt, "DD MMM", "24h"), "26 Dec  14:05");
     }
 }
 
