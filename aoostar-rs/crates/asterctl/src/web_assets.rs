@@ -738,6 +738,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
             </thead>
             <tbody>
               <tr><td>Parity drive</td><td><code>P:&lt;size&gt;</code></td><td><code>P:15T</code></td></tr>
+              <tr><td>Additional drive of a pool</td><td><code>+SSD&lt;first drive&gt;</code></td><td><code>+SSD1</code></td></tr>
               <tr><td>&ge; 10 TB used</td><td>Drop decimal</td><td><code>11T/15T</code></td></tr>
               <tr><td>1&ndash;9.9 TB used</td><td>1 decimal</td><td><code>7.5T/15T</code></td></tr>
               <tr><td>&lt; 1 TB used on TB drive</td><td>GB / TB</td><td><code>71G/4T</code></td></tr>

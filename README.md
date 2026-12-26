@@ -14,8 +14,8 @@ It replaces the heavy vendor software with a fast, memory-safe Alpine Linux cont
 
 - **5 Rotating LCD Panels** (enable/disable any combination live):
   - **Panel 1 — System Overview**: CPU temperature & load, RAM usage (`used/total`), GPU usage & temp, configurable Date & Time, host LAN IP, and dynamically scaled 10GbE upload/download throughput.
-  - **Panel 2 — Drive Temperatures**: Motherboard/storage temp, up to 5 NVMe/SSD slots, and up to 6 SATA HDD bays. Shows `Standby` for spun-down Unraid array drives and does not access them.
-  - **Panel 3 — Storage Capacities**: Total Unraid array summary plus compact, pill-safe usage readouts for every SSD and HDD (with automatic abbreviations like `11T/15T` and `P:15T` for parity).
+  - **Panel 2 — Drive Temperatures**: Temperature of the hottest drive, up to 5 NVMe/SSD slots, and up to 6 SATA HDD bays. Shows `Standby` for spun-down Unraid array drives and does not access them.
+  - **Panel 3 — Storage Capacities**: Total Unraid array summary plus compact, pill-safe usage readouts for every SSD and HDD (with automatic abbreviations like `11T/15T`, `P:15T` for parity, and `+SSD1` for a drive that belongs to the pool of SSD1).
   - **Panel 4 — Docker Overview**: Running/total container count, health summary, stopped count, and an **auto-switching 4-card layout** showing container **name + uptime/downtime** (`Up 3d`, `Crash 12m ago`, `Off 2w ago`). Unpinned crashed or unhealthy containers always surface automatically.
   - **Panel 5 — Virtual Machines**: Running/total VM count, allocated `vCPU / RAM`, and an **auto-switching 4-card layout** showing each VM's **name + state / vCPU / RAM** (`Up • 2C / 4G`).
 - **Embedded WebUI (`http://<server-ip>:8744`)**:

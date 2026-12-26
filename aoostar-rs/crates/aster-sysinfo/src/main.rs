@@ -1113,6 +1113,11 @@ impl SysinfoSource {
             add_sensor(sensors, "net_default_bytes_per_sec", current_bps);
         }
 
+        // On Unraid, it's set together with the other values of disks.ini
+        if !Path::new(UNRAID_DISKS_INI).exists() {
+            add_max_slot_temperature(sensors);
+        }
+
         self.update_docker_sensors(sensors);
         self.update_vm_sensors(sensors);
 
@@ -1867,6 +1872,11 @@ pub fn format_disk_summary(used_bytes: u64, size_bytes: u64) -> String {
 
 /// Format parity disk size compactly so it fits inside the HDD1 pill (e.g. "P:15T" or "P:500G").
 pub fn format_parity_summary(size_bytes: u64) -> String {
+    format!("P:{}", format_disk_size(size_bytes))
+}
+
+/// Format a disk size without usage, e.g. "15T" or "500G".
+fn format_disk_size(size_bytes: u64) -> String {
     const TB: f64 = 1_099_511_627_776.0;
     const GB: f64 = 1_073_741_824.0;
 
@@ -1874,11 +1884,11 @@ pub fn format_parity_summary(size_bytes: u64) -> String {
     let total_gb = size_bytes as f64 / GB;
 
     if total_tb >= 1.0 {
-        format!("P:{:.0}T", total_tb.round())
+        format!("{:.0}T", total_tb.round())
     } else if total_gb >= 1.0 {
-        format!("P:{:.0}G", total_gb.round())
+        format!("{:.0}G", total_gb.round())
     } else {
-        format!("P:{:.0}M", size_bytes as f64 / 1_048_576.0)
+        format!("{:.0}M", size_bytes as f64 / 1_048_576.0)
     }
 }
 
@@ -1887,6 +1897,8 @@ const UNRAID_DISKS_INI: &str = "/var/local/emhttp/disks.ini";
 const HDD_SLOTS: usize = 6;
 /// Number of SSD slots on the display panels
 const SSD_SLOTS: usize = 5;
+/// Temperature of the hottest disk, including disks without a slot
+const MAX_TEMPERATURE_LABEL: &str = "storage_max_temperature";
 
 type DiskProps = HashMap<String, String>;
 
@@ -1939,6 +1951,17 @@ fn array_disk_order(name: &str) -> Option<(u8, u32)> {
     }
 }
 
+/// Split the name of a pool disk into the pool name and the number of the disk.
+///
+/// The first disk has the name of the pool, all others have a number suffix: `cache`, `cache2`, ...
+fn split_pool_disk_name(name: &str) -> (&str, u32) {
+    let pool = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    match name[pool.len()..].parse() {
+        Ok(number) if !pool.is_empty() => (pool, number),
+        _ => (name, 0),
+    }
+}
+
 /// Older Unraid versions without the `spundown` field only report a `*` temperature.
 fn is_spun_down(props: &DiskProps) -> bool {
     match prop(props, "spundown") {
@@ -1968,14 +1991,13 @@ fn read_nvme_temperature(sysfs: &Path, device: &str) -> Option<f32> {
         .map(|millis| millis / 1000.0)
 }
 
-/// Displayed temperature of an Unraid disk: `Standby`, a number, or `*` if not (yet) known.
-fn unraid_disk_temperature(
+/// Temperature of an Unraid disk in Celsius. Returns `None` if it's spun down or not (yet) known.
+fn read_unraid_disk_temperature(
     props: &DiskProps,
-    is_f: bool,
     read_temp: &dyn Fn(&str) -> Option<f32>,
-) -> String {
+) -> Option<f32> {
     if is_spun_down(props) {
-        return "Standby".to_string();
+        return None;
     }
     let device = prop(props, "device");
     let live = if device.starts_with("nvme") {
@@ -1991,8 +2013,29 @@ fn unraid_disk_temperature(
                 read_temp(device)
             }
         })
-        .map(|celsius| format_temperature(celsius, is_f))
-        .unwrap_or_else(|| "*".to_string())
+}
+
+/// Displayed temperature of a disk: `Standby`, a number, or `*` if not (yet) known.
+fn format_disk_temperature(celsius: Option<f32>, spun_down: bool, is_f: bool) -> String {
+    match celsius {
+        Some(celsius) => format_temperature(celsius, is_f),
+        None if spun_down => "Standby".to_string(),
+        None => "*".to_string(),
+    }
+}
+
+/// Set the highest temperature of the storage slots, if the individual disks are not known.
+fn add_max_slot_temperature(sensors: &mut HashMap<String, String>) {
+    let max = sensors
+        .iter()
+        .filter(|(label, _)| {
+            (label.starts_with("storage_ssd[") || label.starts_with("storage_hdd["))
+                && label.ends_with("]_temperature")
+        })
+        .filter_map(|(_, value)| value.parse::<i32>().ok())
+        .max();
+    let max = max.map(|value| value.to_string()).unwrap_or_default();
+    add_sensor(sensors, MAX_TEMPERATURE_LABEL, max);
 }
 
 /// Returns `(size, used, free)` in bytes. The filesystem values in disks.ini are in KiB.
@@ -2084,6 +2127,7 @@ fn add_unraid_storage_sensors(
     let mut active_disks = 0;
     let mut hdds = 0;
     let mut active_hdds = 0;
+    let mut max_temperature: Option<f32> = None;
 
     for (idx, (name, props)) in array_disks.iter().enumerate() {
         let is_parity = name.starts_with("parity");
@@ -2102,25 +2146,27 @@ fn add_unraid_storage_sensors(
             array_free += free;
         }
 
+        let temperature = read_unraid_disk_temperature(props, read_temp);
+        max_temperature = max_temperature
+            .into_iter()
+            .chain(temperature)
+            .reduce(f32::max);
+
         if idx >= HDD_SLOTS {
             continue;
         }
-        // Parity disks and unformatted disks only have a raw size
-        let (size, used) = fs_usage
-            .map(|(size, used, _)| (size, used))
-            .unwrap_or_else(|| {
-                let raw_size = prop_u64(props, "size").unwrap_or(0) * 1024;
-                (raw_size, raw_size)
-            });
-        let summary = match size {
-            0 => String::new(),
-            _ if is_parity => format_parity_summary(size),
-            _ => format_disk_summary(used, size),
+        let raw_size = prop_u64(props, "size").unwrap_or(0) * 1024;
+        let (summary, size, used) = match fs_usage {
+            Some((size, used, _)) => (format_disk_summary(used, size), size, used),
+            None if raw_size == 0 => (String::new(), 0, 0),
+            None if is_parity => (format_parity_summary(raw_size), raw_size, raw_size),
+            // not formatted or not mounted
+            None => (format_disk_size(raw_size), raw_size, 0),
         };
         add_storage_slot(
             sensors,
             &format!("storage_hdd[{idx}]"),
-            &unraid_disk_temperature(props, is_f, read_temp),
+            &format_disk_temperature(temperature, !active, is_f),
             &summary,
             percent(used, size),
             size,
@@ -2161,27 +2207,46 @@ fn add_unraid_storage_sensors(
     }
 
     // Pool disks: map to storage_ssd[x]. Unraid uses the type `Cache` for all pools, whatever their name.
-    let pool_disks: Vec<&DiskProps> = disks
+    let pool_disks: Vec<(&str, &DiskProps)> = disks
         .iter()
         .filter(|(name, props)| {
             is_assigned(props) && (prop(props, "type") == "Cache" || name.starts_with("cache"))
         })
-        .sorted_by_key(|(name, _)| name.to_string())
-        .map(|(_, props)| props)
+        .map(|(name, props)| (name.as_str(), props))
+        .sorted_by_key(|(name, _)| split_pool_disk_name(name))
         .collect();
 
-    for (idx, props) in pool_disks.iter().take(SSD_SLOTS).enumerate() {
-        let (size, used) = unraid_fs_usage(props)
-            .map(|(size, used, _)| (size, used))
-            .unwrap_or_else(|| (prop_u64(props, "size").unwrap_or(0) * 1024, 0));
-        let summary = match size {
-            0 => String::new(),
-            _ => format_disk_summary(used, size),
+    for (idx, (name, props)) in pool_disks.iter().enumerate() {
+        let temperature = read_unraid_disk_temperature(props, read_temp);
+        max_temperature = max_temperature
+            .into_iter()
+            .chain(temperature)
+            .reduce(f32::max);
+
+        if idx >= SSD_SLOTS {
+            continue;
+        }
+        let raw_size = prop_u64(props, "size").unwrap_or(0) * 1024;
+        let (summary, size, used) = if let Some((size, used, _)) = unraid_fs_usage(props) {
+            (format_disk_summary(used, size), size, used)
+        } else {
+            // The usage of a pool with multiple disks is only available in the first disk
+            let (pool, number) = split_pool_disk_name(name);
+            let first_disk = pool_disks.iter().position(|(first, first_props)| {
+                number > 0 && *first == pool && unraid_fs_usage(first_props).is_some()
+            });
+            let summary = match first_disk {
+                Some(first_idx) => format!("+SSD{}", first_idx + 1),
+                None if raw_size == 0 => String::new(),
+                // not formatted or not mounted
+                None => format_disk_size(raw_size),
+            };
+            (summary, raw_size, 0)
         };
         add_storage_slot(
             sensors,
             &format!("storage_ssd[{idx}]"),
-            &unraid_disk_temperature(props, is_f, read_temp),
+            &format_disk_temperature(temperature, is_spun_down(props), is_f),
             &summary,
             percent(used, size),
             size,
@@ -2191,6 +2256,17 @@ fn add_unraid_storage_sensors(
     for idx in pool_disks.len()..SSD_SLOTS {
         add_storage_slot(sensors, &format!("storage_ssd[{idx}]"), "", "", 0.0, 0, 0);
     }
+
+    let all_spun_down = array_disks
+        .iter()
+        .chain(&pool_disks)
+        .all(|(_, props)| is_spun_down(props));
+    let max_temperature = if array_disks.is_empty() && pool_disks.is_empty() {
+        String::new()
+    } else {
+        format_disk_temperature(max_temperature, all_spun_down, is_f)
+    };
+    add_sensor(sensors, MAX_TEMPERATURE_LABEL, max_temperature);
 }
 
 fn update_linux_storage_sensors(
@@ -2899,6 +2975,93 @@ mod tests {
         assert_eq!(sensors["storage_ssd[2]_temperature"], "");
         // no array: never report standby
         assert_eq!(sensors["unraid_all_disks_standby"], "false");
+    }
+
+    fn unraid_pool_disk(name: &str, extra: &str) -> String {
+        let common =
+            "device=\"nvme0n1\"\ntype=\"Cache\"\ntemp=\"40\"\nspundown=\"0\"\nsize=\"2147483648\"";
+        unraid_disk(name, &format!("{common}\n{extra}"))
+    }
+
+    fn ssd_summaries(ini: &str) -> Vec<String> {
+        let sensors = unraid_sensors(ini);
+        (0..SSD_SLOTS)
+            .map(|idx| sensors[&format!("storage_ssd[{idx}]_summary")].clone())
+            .collect()
+    }
+
+    #[test]
+    fn test_unraid_pool_with_multiple_disks() {
+        let usage = "fsSize=\"2147483648\"\nfsFree=\"1073741824\"";
+        let no_usage = "fsSize=\"0\"\nfsFree=\"0\"";
+
+        // mirror, and disks in numerical order
+        let ini = unraid_pool_disk("cache10", "")
+            + &unraid_pool_disk("cache2", no_usage)
+            + &unraid_pool_disk("cache", usage);
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "+SSD1", "+SSD1", "", ""]);
+
+        // separate pools always show their own usage, whatever their name
+        let ini = unraid_pool_disk("cache", usage) + &unraid_pool_disk("scratch", usage);
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "1.0T/2T", "", "", ""]);
+        let ini = unraid_pool_disk("cache", usage) + &unraid_pool_disk("cache2", usage);
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "1.0T/2T", "", "", ""]);
+
+        // refers to the disk of the same pool
+        let ini = unraid_pool_disk("apps", usage)
+            + &unraid_pool_disk("cache", usage)
+            + &unraid_pool_disk("cache2", "");
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "1.0T/2T", "+SSD2", "", ""]);
+
+        // not formatted, and a pool which isn't mounted
+        let ini = unraid_pool_disk("apps", usage)
+            + &unraid_pool_disk("scratch", "")
+            + &unraid_pool_disk("vms", "")
+            + &unraid_pool_disk("vms2", "");
+        assert_eq!(ssd_summaries(&ini), ["1.0T/2T", "2T", "2T", "2T", ""]);
+    }
+
+    #[test]
+    fn test_unraid_max_temperature() {
+        let max = |ini: &str| unraid_sensors(ini)["storage_max_temperature"].clone();
+        let hdd = |nr: u8, temp: &str, spundown: u8| {
+            let device = if spundown == 1 { "sleeping" } else { "sda" };
+            unraid_disk(
+                &format!("disk{nr}"),
+                &format!("device=\"{device}\"\ntemp=\"{temp}\"\nspundown=\"{spundown}\""),
+            )
+        };
+        let sleeping: String = (1..=6).map(|nr| hdd(nr, "*", 1)).collect();
+
+        assert_eq!(max(""), "");
+        assert_eq!(max(&sleeping), "Standby");
+        assert_eq!(
+            max(&(sleeping.clone() + &unraid_pool_disk("cache", ""))),
+            "40"
+        );
+        // disks without a slot are included
+        let ini = sleeping.clone() + &unraid_pool_disk("cache", "") + &hdd(7, "55", 0);
+        assert_eq!(max(&ini), "55");
+        // active, but temperature not known
+        assert_eq!(max(&(sleeping + &hdd(7, "*", 0))), "*");
+    }
+
+    #[test]
+    fn test_max_slot_temperature() {
+        let mut sensors = HashMap::new();
+        add_max_slot_temperature(&mut sensors);
+        assert_eq!(sensors[MAX_TEMPERATURE_LABEL], "");
+        for (label, value) in [
+            ("storage_ssd[0]_temperature", "9"),
+            ("storage_hdd[1]_temperature", "41"),
+            ("storage_hdd[2]_temperature", "Standby"),
+            ("storage_hdd[2]_usage_percent", "80"),
+            ("temperature_cpu", "70"),
+        ] {
+            add_sensor(&mut sensors, label, value);
+        }
+        add_max_slot_temperature(&mut sensors);
+        assert_eq!(sensors[MAX_TEMPERATURE_LABEL], "41");
     }
 
     #[test]

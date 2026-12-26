@@ -26,7 +26,9 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 - A single invalid request could crash the display process, even without knowing the password. The `tiny_http` library was
   replaced with a minimal server that limits the size, duration, and number of requests.
 - Panels 1 and 2 showed the unit ℃ if Fahrenheit was selected.
-- The mainboard temperature on panel 2 was never updated if it was read from a fallback sensor.
+- The mainboard temperature was never updated if it was read from a fallback sensor.
+- Panel 3 showed an empty drive like `0G/2T` for the additional drives of a pool. They now refer to the first drive of the
+  pool, e.g. `+SSD1`. Unformatted drives only show their size.
 - VM names with special characters like `&` were always shown as stopped.
 - The metrics collector was not restarted after an error.
 - An unrelated serial device could be used if the display was not found.
@@ -38,6 +40,8 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 - License information in the container image.
 
 ### Changed
+- Panel 2 shows the temperature of the hottest drive below "STORAGE" instead of the mainboard temperature. The sensor
+  `motherboard_temperature` is still available for custom panels.
 - The WebUI validates all settings and rejects requests from other websites.
 - `asterctl` is restarted with an increasing delay after repeated errors.
 - Images are only published manually and after all tests have passed.
