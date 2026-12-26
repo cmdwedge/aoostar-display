@@ -33,9 +33,30 @@ It replaces the heavy vendor software with a fast, memory-safe Alpine Linux cont
 
 ---
 
-## Quick Start (Pre-Built Image from GHCR)
+## Installation
 
-Pull and run the pre-built image with host networking (recommended so the container sees your real LAN IP and physical 10GbE throughput):
+### Unraid (Recommended)
+
+With the template, the container is fully integrated in Unraid: icon, WebUI link, settings form, autostart, and update notifications.
+
+1. Open a terminal in the Unraid WebGUI and download the template:
+
+   ```bash
+   curl -fsSL -o /boot/config/plugins/dockerMan/templates-user/my-aoostar-display.xml \
+     https://raw.githubusercontent.com/cmdwedge/aoostar-display/main/unraid-template/aoostar-display.xml
+   ```
+
+   This is only required once. Running it again replaces the values you have entered in the form.
+2. Go to **Docker → Add Container** and select `aoostar-display` in the **Template** dropdown.
+3. Check the display device `/dev/ttyACM0` and the paths, then click **Apply**.
+4. Switch on **Autostart** in the Docker tab, otherwise the display stays off after a server reboot.
+5. Click the container icon → **WebUI** to change the settings.
+
+> **Switching from `docker run`**: remove the old container in the Docker tab before adding the new one. Your settings in `appdata` are kept, as long as you don't delete that folder. If the icon is still a question mark, click it, select **Edit**, and then **Apply** without any changes.
+
+### Docker Command Line
+
+Host networking is recommended, so that the container sees your real LAN IP and the physical 10GbE throughput:
 
 ```bash
 docker run -d \
@@ -59,14 +80,7 @@ Then open **`http://<YOUR-UNRAID-IP>:8744`** in your browser.
 > - Omit `/etc/libvirt/qemu` and `/var/run/libvirt/qemu` if you don't run VMs (**Panel 5**).
 > - If your display appears on a different serial device, check `ls -l /dev/serial/by-id/ /dev/ttyACM*` on your host. The display has the USB ID `0416:90A1`. Map it to `/dev/ttyACM0` in the container, e.g. `--device=/dev/ttyACM1:/dev/ttyACM0`.
 
-### Unraid 7.x Template Setup
-
-1. Copy [`unraid-template/aoostar-display.xml`](unraid-template/aoostar-display.xml) into `/boot/config/plugins/dockerMan/templates-user/` on your Unraid flash drive.
-2. In the Unraid WebGUI, go to **Docker → Add Container** and pick `aoostar-display` from the template dropdown.
-3. Confirm `/dev/ttyACM0` and your mounts, then click **Apply**.
-4. Click the container icon → **WebUI** (opens port `8744`).
-
-### Alternative: Bridge Network Mode
+### Bridge Network Mode
 
 If you prefer `--net=bridge`, map port `8744` and mount the network statistics of the host:
 
@@ -90,6 +104,13 @@ docker run -d \
 > `/proc/1/net/dev` is important: `/proc/net/dev` would show the network interfaces of the container.
 >
 > In bridge mode, host network throughput is read from `/host/proc/net/dev`, but the host LAN IP cannot be auto-detected from inside the isolated network namespace.
+
+### Updating
+
+- **Unraid**: click **apply update** in the Docker tab.
+- **Command line**: run `docker pull ghcr.io/cmdwedge/aoostar-display:latest`, remove the container with `docker rm -f aoostar-display`, and start it again with the same command as before.
+
+Your settings and customized files in `/config` are kept. See the [changelog](CHANGELOG.md) for upgrade notes. Every release is also available with its version number, e.g. `ghcr.io/cmdwedge/aoostar-display:1.0.0`, if you don't want to use `latest`.
 
 ---
 
