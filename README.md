@@ -20,6 +20,7 @@ It replaces the heavy vendor software with a fast, memory-safe Alpine Linux cont
   - **Panel 5 — Virtual Machines**: Running/total VM count, allocated `vCPU / RAM`, and an **auto-switching 4-card layout** showing each VM's **name + state / vCPU / RAM** (`Up • 2C / 4G`).
 - **Embedded WebUI (`http://<server-ip>:8744`)**:
   - Live `960×376` LCD screen mirror preview.
+  - Light and dark mode, or automatically the same as your device.
   - One-click **Power On / Power Off / Auto Mode / Next Panel** buttons.
   - Live telemetry bar (LAN IP, CPU, RAM, Network, Array, Disks, Docker, VMs).
   - **Global Panel Settings**: active panels, rotation interval, `°C`/`°F`, Date & Time format dropdowns.

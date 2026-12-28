@@ -5,6 +5,13 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 
 ## Unreleased
 
+### Added
+- WebUI: light and dark mode. By default, the setting of your device is used. The selection at the top of the page is
+  stored in the browser.
+
+### Fixed
+- WebUI: the page was too wide for phones.
+
 ### Changed
 - Much shorter container log: panel changes (a line every 30 seconds) and the list of all panels and sensors at the start
   are no longer logged by default. Set the log level to `debug` to see them.
