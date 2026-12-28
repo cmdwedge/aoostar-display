@@ -6,6 +6,8 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 ## Unreleased
 
 ### Changed
+- Much shorter container log: panel changes (a line every 30 seconds) and the list of all panels and sensors at the start
+  are no longer logged by default. Set the log level to `debug` to see them.
 - Unraid template: follow the rules of Community Applications (valid category, plain description, requirements), and use
   drop-down lists for settings with fixed values. Existing installations are not affected.
 

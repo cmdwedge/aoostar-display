@@ -10,7 +10,7 @@
 use anyhow::Context;
 use image::{Rgb, Rgba};
 use imageproc::definitions::HasWhite;
-use log::{info, warn};
+use log::{debug, info, warn};
 use regex::Regex;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -35,12 +35,12 @@ pub fn load_cfg<P: AsRef<Path>>(path: P) -> anyhow::Result<MonitorConfig> {
         }
         let panel = &config.panels[active as usize - 1];
 
-        println!(
+        debug!(
             "Panel {active}: {}",
             panel.img.as_deref().unwrap_or_default()
         );
         for sensor in &panel.sensor {
-            println!(
+            debug!(
                 "  {}: {} {} {}",
                 sensor.label,
                 sensor

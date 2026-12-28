@@ -373,7 +373,7 @@ fn run_sensor_panel<B: Into<PathBuf>>(
             .get_next_active_panel_with_id()
             .ok_or(anyhow!("No active panel"))?;
 
-        info!(
+        debug!(
             "Switching panel {}: {}",
             current_panel_id,
             panel.friendly_name()

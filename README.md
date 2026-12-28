@@ -146,7 +146,7 @@ These variables are used on every start:
 | `ENABLE_SYSINFO` | `true` | Collect system metrics. Disable to only use your own sensor files. |
 | `PANEL_CONFIG` | | Path of an alternative panel configuration instead of `/config/monitor.json`. |
 | `AUTO_OFF_ON_STOP` | `true` | Turn off LCD backlight on container stop. |
-| `RUST_LOG` | `info` | Logging verbosity (`info`, `debug`, `warn`, `error`). |
+| `RUST_LOG` | `info` | Logging verbosity (`info`, `debug`, `warn`, `error`). `debug` also logs every panel change and display update: only use it for troubleshooting. |
 
 These variables are **only used on first start** to create `/config/settings.json`. Afterwards, change the settings in the WebUI, or delete `settings.json` to start over. Invalid values are ignored and logged:
 
