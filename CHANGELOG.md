@@ -3,6 +3,12 @@
 Changes of the container and the modified `aoostar-rs` tools.
 See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes up to the fork.
 
+## Unreleased
+
+### Changed
+- Unraid template: follow the rules of Community Applications (valid category, plain description, requirements), and use
+  drop-down lists for settings with fixed values. Existing installations are not affected.
+
 ## 1.0.0 - 2026-12-26
 
 First release. The changes below are relative to the earlier images without a version number.
