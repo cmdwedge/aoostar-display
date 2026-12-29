@@ -3,7 +3,7 @@
 Changes of the container and the modified `aoostar-rs` tools.
 See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes up to the fork.
 
-## Unreleased
+## 1.1.0 - 2026-12-29
 
 ### Added
 - WebUI: light and dark mode. By default, the setting of your device is used. The selection at the top of the page is
