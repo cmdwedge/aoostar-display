@@ -76,6 +76,7 @@ jobs:
           context: .
           push: false
           load: true
+          build-args: APP_VERSION=1.2.3-ci
           tags: aoostar-display:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -85,6 +86,8 @@ jobs:
           docker run -d --name ci -p 8744:8744 -e SWITCH_TIME=77 aoostar-display:ci
           sleep 10
           docker logs ci
+          docker logs ci 2>&1 | grep -q 'Starting aoostar-display 1.2.3-ci'
+          curl -sSf http://localhost:8744/api/status | grep -q '"version":"1.2.3-ci"'
           # There is no display in CI: the WebUI must be available nevertheless
           curl -sSf http://localhost:8744/api/status | grep -q '"display_connected":false'
           curl -sSf -o preview.jpg http://localhost:8744/api/preview && file preview.jpg | grep JPEG

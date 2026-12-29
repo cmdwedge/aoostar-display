@@ -221,7 +221,7 @@ This project would not exist without the incredible reverse-engineering and open
 - **[Markus Zehnder (`zehnm/aoostar-rs`)](https://github.com/zehnm/aoostar-rs)** — for reverse-engineering the AOOSTAR LCD serial protocol and creating the clean, fast Rust crates (`asterctl`, `asterctl-lcd`, and `aster-sysinfo`) that power the core of this container. All original copyright notices and licenses are preserved intact.
 - **Fonts**: HarmonyOS Sans SC and DejaVu Sans (see `aoostar-rs/fonts/`).
 
-Forks, issues, and pull requests are warmly welcome!
+Forks, issues, and pull requests are warmly welcome! To report a problem, please use the link at the bottom of the WebUI, or the [form on GitHub](https://github.com/cmdwedge/aoostar-display/issues/new?template=bug_report.yml).
 
 ---
 

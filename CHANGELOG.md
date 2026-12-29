@@ -8,6 +8,9 @@ See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes 
 ### Added
 - WebUI: light and dark mode. By default, the setting of your device is used. The selection at the top of the page is
   stored in the browser.
+- WebUI: the version is shown at the bottom of the page, with links to the changelog and for reporting a problem. It is
+  also in the first line of the container log.
+- WebUI: show if there are unsaved changes, and ask before leaving the page without saving them.
 
 ### Fixed
 - WebUI: the page was too wide for phones.

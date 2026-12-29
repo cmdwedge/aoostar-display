@@ -335,6 +335,10 @@ fn run_sensor_panel<B: Into<PathBuf>>(
 
     web::start_web_server(web::WebServerConfig {
         port: web_port,
+        version: std::env::var("APP_VERSION")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "dev".to_string()),
         settings_path: settings_path.clone(),
         password: std::env::var("WEB_PASSWORD").ok().filter(|p| !p.is_empty()),
         allowed_hosts,

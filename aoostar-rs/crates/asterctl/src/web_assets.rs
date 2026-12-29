@@ -330,7 +330,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     /* Grid Section */
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
       gap: 24px;
     }
     .card {
@@ -500,6 +500,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       color: var(--text-muted);
       background: var(--item-bg);
       border: 1px dashed var(--card-border);
+      overflow-wrap: anywhere;
       border-radius: 8px;
       padding: 14px;
       line-height: 1.5;
@@ -520,6 +521,25 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       backdrop-filter: blur(16px);
       z-index: 100;
     }
+    .save-bar.saved {
+      border-color: var(--card-border);
+      box-shadow: 0 8px 24px var(--save-bar-shadow);
+    }
+    button:disabled, button:disabled:hover {
+      opacity: 0.45;
+      cursor: default;
+      transform: none;
+      box-shadow: none;
+    }
+    footer {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 18px;
+      justify-content: center;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    footer a { color: var(--cyan); }
     .toast {
       color: var(--green);
       font-size: 14px;
@@ -863,17 +883,23 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       </div>
 
       <!-- Save Bar -->
-      <div class="save-bar">
+      <div class="save-bar saved" id="save-bar">
         <div>
-          <strong>Ready to apply?</strong>
+          <strong id="save-state">Loading settings...</strong>
           <span class="hint" style="margin-left:8px;">Changes take effect live in &lt; 5s without restarting.</span>
         </div>
         <div style="display:flex; align-items:center; gap:16px;">
           <span class="toast" id="save-toast">Settings saved & applied live!</span>
-          <button type="submit" class="btn-primary">Save Settings</button>
+          <button type="submit" class="btn-primary" id="save-button" disabled>Save Settings</button>
         </div>
       </div>
     </form>
+
+    <footer>
+      <span>aoostar-display <span id="app-version"></span></span>
+      <a href="https://github.com/cmdwedge/aoostar-display/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">What's new</a>
+      <a id="report-link" href="https://github.com/cmdwedge/aoostar-display/issues/new?template=bug_report.yml" target="_blank" rel="noopener noreferrer">Report a problem</a>
+    </footer>
   </div>
 
   <script>
@@ -882,6 +908,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     let currentSettings = {};
     let knownInterfaces = new Set(['br0', 'bond0', 'eth0', 'eth1']);
     let settingsLoaded = false;
+    // Form content as of the last load or save, for detecting unsaved changes
+    let savedState = null;
     let lastDockerListKey = null;
     let lastVmListKey = null;
     let pinnedContainers = [];
@@ -1050,7 +1078,13 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         const res = await fetch('/api/status');
         if (!res.ok) return;
         const data = await res.json();
-        
+
+        if (data.version && document.getElementById('app-version').textContent !== data.version) {
+          document.getElementById('app-version').textContent = data.version;
+          document.getElementById('report-link').href =
+            'https://github.com/cmdwedge/aoostar-display/issues/new?template=bug_report.yml&version=' + encodeURIComponent(data.version);
+        }
+
         const badge = document.getElementById('status-badge');
         const bezel = document.getElementById('lcd-bezel');
         const headerText = document.getElementById('header-status');
@@ -1211,19 +1245,16 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         document.getElementById('net-wake-mb').value = wakeMb;
         document.getElementById('net-wake-mb-val').textContent = wakeMb + ' MB/s';
         settingsLoaded = true;
+        savedState = JSON.stringify(readForm());
+        updateSaveBar();
       } catch (e) {
         console.error("Settings load failed", e);
         setTimeout(loadSettings, 3000);
       }
     }
 
-    async function saveSettings(e) {
-      e.preventDefault();
-      if (!settingsLoaded) {
-        // The form still contains default values, which would overwrite the stored settings
-        alert('The current settings have not been loaded yet. Please try again in a few seconds.');
-        return;
-      }
+    // Returns the settings document for the current content of the form
+    function readForm() {
       const activePanels = [];
       if (document.getElementById('panel-1').checked) activePanels.push(1);
       if (document.getElementById('panel-2').checked) activePanels.push(2);
@@ -1232,7 +1263,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (document.getElementById('panel-5').checked) activePanels.push(5);
       if (activePanels.length === 0) activePanels.push(1);
 
-      const payload = {
+      return {
         general: {
           webPort: currentSettings.general?.webPort || 8744,
           switchTime: parseInt(document.getElementById('switch-time').value, 10),
@@ -1269,6 +1300,29 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           pinnedVms: pinnedVms.slice(0, 8)
         }
       };
+    }
+
+    function hasUnsavedChanges() {
+      return settingsLoaded && JSON.stringify(readForm()) !== savedState;
+    }
+
+    function updateSaveBar() {
+      if (!settingsLoaded) return;
+      const unsaved = hasUnsavedChanges();
+      document.getElementById('save-bar').classList.toggle('saved', !unsaved);
+      document.getElementById('save-state').textContent = unsaved ? 'You have unsaved changes' : 'No unsaved changes';
+      document.getElementById('save-button').disabled = !unsaved;
+      if (unsaved) document.getElementById('save-toast').style.display = 'none';
+    }
+
+    async function saveSettings(e) {
+      e.preventDefault();
+      if (!settingsLoaded) {
+        // The form still contains default values, which would overwrite the stored settings
+        alert('The current settings have not been loaded yet. Please try again in a few seconds.');
+        return;
+      }
+      const payload = readForm();
 
       try {
         const res = await fetch('/api/settings', {
@@ -1277,6 +1331,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           body: JSON.stringify(payload)
         });
         if (!res.ok) throw new Error(await res.text());
+        // Not the current form: it might have been changed again in the meantime
+        savedState = JSON.stringify(payload);
+        updateSaveBar();
         const toast = document.getElementById('save-toast');
         toast.style.display = 'inline';
         setTimeout(() => { toast.style.display = 'none'; }, 4000);
@@ -1315,6 +1372,17 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const img = document.getElementById('lcd-preview');
       img.src = '/api/preview?t=' + new Date().getTime();
     }
+
+    // These events are received after the handlers of the individual controls
+    const settingsForm = document.getElementById('settings-form');
+    settingsForm.addEventListener('input', updateSaveBar);
+    settingsForm.addEventListener('change', updateSaveBar);
+    window.addEventListener('beforeunload', (e) => {
+      if (hasUnsavedChanges()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
 
     setInterval(refreshPreview, 2000);
     setInterval(loadStatus, 3000);

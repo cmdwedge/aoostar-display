@@ -74,6 +74,10 @@ ENV DEVICE="/dev/ttyACM0" \
     AUTO_OFF_ON_STOP="true" \
     RUST_LOG="info"
 
+# Version shown in the WebUI and in the log. Set by the publish workflow.
+ARG APP_VERSION=dev
+ENV APP_VERSION="${APP_VERSION}"
+
 # Embedded WebUI management port
 EXPOSE 8744
 
