@@ -1,0 +1,45 @@
+name: Report a problem
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version of aoostar-display
+      description: Shown at the bottom of the WebUI, and in the first line of the container log.
+      placeholder: 1.1.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Unraid version
+      description: If you do not use Unraid, please enter your operating system.
+      placeholder: 7.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      options:
+        - AOOSTAR WTR Max
+        - AOOSTAR GEM12+ PRO
+        - Other (please describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Please also describe what you expected. A photo of the display or a screenshot of the WebUI helps.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Container log
+      description: |
+        In Unraid, click the container icon and select **Logs**, or run `docker logs --tail 200 aoostar-display` in a terminal.
+        This form is public: remove anything you do not want to share, such as container names or IP addresses.
+      render: text

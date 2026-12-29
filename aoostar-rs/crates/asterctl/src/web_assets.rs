@@ -10,8 +10,33 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AOOSTAR WTR Max - Display Control</title>
+  <script>
+    // Set the theme before the page is drawn. It is a preference of this browser, not of the server.
+    const THEME_KEY = 'aoostar-display-theme';
+    const systemLight = window.matchMedia('(prefers-color-scheme: light)');
+    let theme = 'system';
+    try {
+      const stored = localStorage.getItem(THEME_KEY);
+      if (stored === 'light' || stored === 'dark') theme = stored;
+    } catch (e) { /* storage is blocked: the selection is only used until the page is closed */ }
+
+    function applyTheme() {
+      const light = theme === 'light' || (theme === 'system' && systemLight.matches);
+      document.documentElement.dataset.theme = light ? 'light' : 'dark';
+    }
+
+    function setTheme(value) {
+      theme = value;
+      applyTheme();
+      try { localStorage.setItem(THEME_KEY, value); } catch (e) { /* see above */ }
+    }
+
+    systemLight.addEventListener('change', applyTheme);
+    applyTheme();
+  </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0f19;
       --card-bg: rgba(22, 27, 34, 0.85);
       --card-border: #30363d;
@@ -24,7 +49,42 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       --green: #2ea043;
       --green-glow: rgba(46, 160, 67, 0.25);
       --red: #f85149;
+      --cyan-tint: rgba(0, 229, 255, 0.12);
+      --btn-bg: #21262d;
+      --btn-hover-bg: #30363d;
+      --btn-hover-border: #8b949e;
+      --input-bg: #0d1117;
+      --item-bg: #101520;
+      --slider-off: #30363d;
+      --save-bar-bg: rgba(22, 27, 34, 0.95);
+      --save-bar-shadow: rgba(0, 0, 0, 0.7);
+      --bezel-shadow: rgba(0, 0, 0, 0.6);
       --radius: 12px;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #eef1f5;
+      --card-bg: #ffffff;
+      --card-border: #d0d7de;
+      --text: #1f2328;
+      --text-muted: #57606a;
+      --cyan: #006a85;
+      --cyan-glow: rgba(0, 106, 133, 0.2);
+      --orange: #9a3f00;
+      --orange-glow: rgba(255, 145, 0, 0.18);
+      --green: #116329;
+      --green-glow: rgba(46, 160, 67, 0.16);
+      --red: #cf222e;
+      --cyan-tint: rgba(0, 106, 133, 0.1);
+      --btn-bg: #f6f8fa;
+      --btn-hover-bg: #e7ebef;
+      --btn-hover-border: #8c959f;
+      --input-bg: #ffffff;
+      --item-bg: #f6f8fa;
+      --slider-off: #848d97;
+      --save-bar-bg: rgba(255, 255, 255, 0.95);
+      --save-bar-shadow: rgba(31, 35, 40, 0.2);
+      --bezel-shadow: rgba(31, 35, 40, 0.3);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -46,6 +106,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     }
     header {
       display: flex;
+      flex-wrap: wrap;
+      gap: 12px 24px;
       justify-content: space-between;
       align-items: center;
       padding: 16px 24px;
@@ -58,6 +120,13 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       height: 22px;
       width: auto;
       display: block;
+    }
+    /* The logo is white */
+    :root[data-theme="light"] .brand-logo {
+      height: 38px;
+      padding: 8px 12px;
+      background: #161b22;
+      border-radius: 8px;
     }
     .brand-divider {
       width: 1px;
@@ -118,6 +187,17 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       letter-spacing: 1px;
     }
     h1 { font-size: 20px; font-weight: 600; }
+    .header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    .header-controls select {
+      width: auto;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
     .status-badge {
       display: flex;
       align-items: center;
@@ -167,7 +247,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       border: 4px solid #22272e;
       border-radius: 14px;
       padding: 6px;
-      box-shadow: 0 12px 32px rgba(0,0,0,0.6), 0 0 16px var(--cyan-glow);
+      box-shadow: 0 12px 32px var(--bezel-shadow), 0 0 16px var(--cyan-glow);
       width: 100%;
       max-width: 960px;
       aspect-ratio: 960 / 376;
@@ -193,8 +273,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       top: 12px;
       right: 14px;
       background: rgba(11, 15, 25, 0.85);
-      border: 1px solid var(--orange);
-      color: var(--orange);
+      border: 1px solid #ff9100;
+      color: #ff9100;
       font-size: 12px;
       font-weight: 700;
       padding: 5px 12px;
@@ -212,7 +292,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       width: 100%;
     }
     button, .btn {
-      background: #21262d;
+      background: var(--btn-bg);
       color: var(--text);
       border: 1px solid var(--card-border);
       padding: 10px 18px;
@@ -226,8 +306,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       transition: all 0.2s ease;
     }
     button:hover, .btn:hover {
-      background: #30363d;
-      border-color: #8b949e;
+      background: var(--btn-hover-bg);
+      border-color: var(--btn-hover-border);
       transform: translateY(-1px);
     }
     button.btn-primary {
@@ -250,7 +330,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     /* Grid Section */
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
       gap: 24px;
     }
     .card {
@@ -292,7 +372,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       color: var(--text-muted);
     }
     input[type="text"], input[type="time"], input[type="number"], select {
-      background: #0d1117;
+      background: var(--input-bg);
       border: 1px solid var(--card-border);
       color: var(--text);
       padding: 8px 14px;
@@ -314,7 +394,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .toggle-switch input { opacity: 0; width: 0; height: 0; }
     .slider {
       position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0;
-      background-color: #30363d;
+      background-color: var(--slider-off);
       transition: .3s;
       border-radius: 24px;
     }
@@ -336,7 +416,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 12px;
-      background: #101520;
+      background: var(--item-bg);
       padding: 10px 14px;
       border-radius: 8px;
       border: 1px solid var(--card-border);
@@ -354,7 +434,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      background: #101520;
+      background: var(--item-bg);
       padding: 10px 14px;
       border-radius: 8px;
       border: 1px solid var(--card-border);
@@ -379,7 +459,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .active-iface-tag {
       font-size: 12px;
       color: var(--cyan);
-      background: rgba(0, 229, 255, 0.12);
+      background: var(--cyan-tint);
       padding: 3px 8px;
       border-radius: 10px;
       font-weight: 600;
@@ -396,7 +476,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 10px;
-      background: #101520;
+      background: var(--item-bg);
       padding: 8px 12px;
       border-radius: 8px;
       border: 1px solid var(--card-border);
@@ -418,8 +498,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .watchlist-empty {
       font-size: 13px;
       color: var(--text-muted);
-      background: #101520;
+      background: var(--item-bg);
       border: 1px dashed var(--card-border);
+      overflow-wrap: anywhere;
       border-radius: 8px;
       padding: 14px;
       line-height: 1.5;
@@ -429,9 +510,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .save-bar {
       position: sticky;
       bottom: 24px;
-      background: rgba(22, 27, 34, 0.95);
+      background: var(--save-bar-bg);
       border: 1px solid var(--cyan);
-      box-shadow: 0 8px 24px rgba(0,0,0,0.7), 0 0 16px var(--cyan-glow);
+      box-shadow: 0 8px 24px var(--save-bar-shadow), 0 0 16px var(--cyan-glow);
       border-radius: var(--radius);
       padding: 14px 24px;
       display: flex;
@@ -440,6 +521,25 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       backdrop-filter: blur(16px);
       z-index: 100;
     }
+    .save-bar.saved {
+      border-color: var(--card-border);
+      box-shadow: 0 8px 24px var(--save-bar-shadow);
+    }
+    button:disabled, button:disabled:hover {
+      opacity: 0.45;
+      cursor: default;
+      transform: none;
+      box-shadow: none;
+    }
+    footer {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 18px;
+      justify-content: center;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    footer a { color: var(--cyan); }
     .toast {
       color: var(--green);
       font-size: 14px;
@@ -454,7 +554,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       gap: 12px;
     }
     .stat-chip {
-      background: #0d1117;
+      background: var(--input-bg);
       border: 1px solid var(--card-border);
       border-radius: 8px;
       padding: 10px;
@@ -472,6 +572,11 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       color: var(--text-muted);
       text-transform: uppercase;
     }
+
+    @media (max-width: 520px) {
+      .brand { flex-wrap: wrap; }
+      .brand-divider { display: none; }
+    }
   </style>
 </head>
 <body>
@@ -485,9 +590,16 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <p class="hint">Front Panel Monitor & Power Controller</p>
         </div>
       </div>
-      <div class="status-badge" id="status-badge">
-        <span class="pulse-dot"></span>
-        <span id="header-status">Daemon Online</span>
+      <div class="header-controls">
+        <div class="status-badge" id="status-badge">
+          <span class="pulse-dot"></span>
+          <span id="header-status">Daemon Online</span>
+        </div>
+        <select id="theme-select" aria-label="Color theme" title="Color theme of this page" onchange="setTheme(this.value)">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
       </div>
     </header>
 
@@ -771,23 +883,33 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       </div>
 
       <!-- Save Bar -->
-      <div class="save-bar">
+      <div class="save-bar saved" id="save-bar">
         <div>
-          <strong>Ready to apply?</strong>
+          <strong id="save-state">Loading settings...</strong>
           <span class="hint" style="margin-left:8px;">Changes take effect live in &lt; 5s without restarting.</span>
         </div>
         <div style="display:flex; align-items:center; gap:16px;">
           <span class="toast" id="save-toast">Settings saved & applied live!</span>
-          <button type="submit" class="btn-primary">Save Settings</button>
+          <button type="submit" class="btn-primary" id="save-button" disabled>Save Settings</button>
         </div>
       </div>
     </form>
+
+    <footer>
+      <span>aoostar-display <span id="app-version"></span></span>
+      <a href="https://github.com/cmdwedge/aoostar-display/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">What's new</a>
+      <a id="report-link" href="https://github.com/cmdwedge/aoostar-display/issues/new?template=bug_report.yml" target="_blank" rel="noopener noreferrer">Report a problem</a>
+    </footer>
   </div>
 
   <script>
+    document.getElementById('theme-select').value = theme;
+
     let currentSettings = {};
     let knownInterfaces = new Set(['br0', 'bond0', 'eth0', 'eth1']);
     let settingsLoaded = false;
+    // Form content as of the last load or save, for detecting unsaved changes
+    let savedState = null;
     let lastDockerListKey = null;
     let lastVmListKey = null;
     let pinnedContainers = [];
@@ -956,7 +1078,13 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         const res = await fetch('/api/status');
         if (!res.ok) return;
         const data = await res.json();
-        
+
+        if (data.version && document.getElementById('app-version').textContent !== data.version) {
+          document.getElementById('app-version').textContent = data.version;
+          document.getElementById('report-link').href =
+            'https://github.com/cmdwedge/aoostar-display/issues/new?template=bug_report.yml&version=' + encodeURIComponent(data.version);
+        }
+
         const badge = document.getElementById('status-badge');
         const bezel = document.getElementById('lcd-bezel');
         const headerText = document.getElementById('header-status');
@@ -995,18 +1123,18 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           
           if (s.unraid_all_disks_standby === 'true') {
             document.getElementById('stat-standby').textContent = 'All Standby';
-            document.getElementById('stat-standby').style.color = '#ff9100';
+            document.getElementById('stat-standby').style.color = 'var(--orange)';
           } else {
             const active = s.unraid_active_disks || '?';
             const total = s.unraid_total_disks || '?';
             document.getElementById('stat-standby').textContent = active + '/' + total + ' Active';
-            document.getElementById('stat-standby').style.color = '#00e5ff';
+            document.getElementById('stat-standby').style.color = 'var(--cyan)';
           }
 
           const dockerEl = document.getElementById('stat-docker');
           dockerEl.textContent = s.docker_summary || 'N/A';
           const dockerProbs = parseInt(s.docker_problems || '0', 10);
-          dockerEl.style.color = dockerProbs > 0 ? '#f85149' : '#00e5ff';
+          dockerEl.style.color = dockerProbs > 0 ? 'var(--red)' : 'var(--cyan)';
 
           document.getElementById('stat-vms').textContent = s.vm_summary || 'N/A';
 
@@ -1117,19 +1245,16 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         document.getElementById('net-wake-mb').value = wakeMb;
         document.getElementById('net-wake-mb-val').textContent = wakeMb + ' MB/s';
         settingsLoaded = true;
+        savedState = JSON.stringify(readForm());
+        updateSaveBar();
       } catch (e) {
         console.error("Settings load failed", e);
         setTimeout(loadSettings, 3000);
       }
     }
 
-    async function saveSettings(e) {
-      e.preventDefault();
-      if (!settingsLoaded) {
-        // The form still contains default values, which would overwrite the stored settings
-        alert('The current settings have not been loaded yet. Please try again in a few seconds.');
-        return;
-      }
+    // Returns the settings document for the current content of the form
+    function readForm() {
       const activePanels = [];
       if (document.getElementById('panel-1').checked) activePanels.push(1);
       if (document.getElementById('panel-2').checked) activePanels.push(2);
@@ -1138,7 +1263,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (document.getElementById('panel-5').checked) activePanels.push(5);
       if (activePanels.length === 0) activePanels.push(1);
 
-      const payload = {
+      return {
         general: {
           webPort: currentSettings.general?.webPort || 8744,
           switchTime: parseInt(document.getElementById('switch-time').value, 10),
@@ -1175,6 +1300,29 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           pinnedVms: pinnedVms.slice(0, 8)
         }
       };
+    }
+
+    function hasUnsavedChanges() {
+      return settingsLoaded && JSON.stringify(readForm()) !== savedState;
+    }
+
+    function updateSaveBar() {
+      if (!settingsLoaded) return;
+      const unsaved = hasUnsavedChanges();
+      document.getElementById('save-bar').classList.toggle('saved', !unsaved);
+      document.getElementById('save-state').textContent = unsaved ? 'You have unsaved changes' : 'No unsaved changes';
+      document.getElementById('save-button').disabled = !unsaved;
+      if (unsaved) document.getElementById('save-toast').style.display = 'none';
+    }
+
+    async function saveSettings(e) {
+      e.preventDefault();
+      if (!settingsLoaded) {
+        // The form still contains default values, which would overwrite the stored settings
+        alert('The current settings have not been loaded yet. Please try again in a few seconds.');
+        return;
+      }
+      const payload = readForm();
 
       try {
         const res = await fetch('/api/settings', {
@@ -1183,6 +1331,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           body: JSON.stringify(payload)
         });
         if (!res.ok) throw new Error(await res.text());
+        // Not the current form: it might have been changed again in the meantime
+        savedState = JSON.stringify(payload);
+        updateSaveBar();
         const toast = document.getElementById('save-toast');
         toast.style.display = 'inline';
         setTimeout(() => { toast.style.display = 'none'; }, 4000);
@@ -1221,6 +1372,17 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const img = document.getElementById('lcd-preview');
       img.src = '/api/preview?t=' + new Date().getTime();
     }
+
+    // These events are received after the handlers of the individual controls
+    const settingsForm = document.getElementById('settings-form');
+    settingsForm.addEventListener('input', updateSaveBar);
+    settingsForm.addEventListener('change', updateSaveBar);
+    window.addEventListener('beforeunload', (e) => {
+      if (hasUnsavedChanges()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
 
     setInterval(refreshPreview, 2000);
     setInterval(loadStatus, 3000);

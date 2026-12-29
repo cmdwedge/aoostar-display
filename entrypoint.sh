@@ -121,7 +121,7 @@ cleanup() {
 
 trap cleanup SIGTERM SIGINT SIGHUP
 
-log_info "=== Starting Aoostar WTR Max Display Daemon ==="
+log_info "=== Starting aoostar-display ${APP_VERSION:-dev} ==="
 
 # ------------------------------------------------------------------------------
 # 0. Timezone Configuration & Auto-Detection

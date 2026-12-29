@@ -36,6 +36,8 @@ static FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct WebServerConfig {
     pub port: u16,
+    /// Version of the container image.
+    pub version: String,
     pub settings_path: PathBuf,
     /// Optional password for HTTP basic authentication. The username is ignored.
     pub password: Option<String>,
@@ -242,6 +244,7 @@ fn get_status(config: &WebServerConfig) -> Response {
         .clone();
 
     let status = serde_json::json!({
+        "version": config.version,
         "power_state": power_state.trim(),
         "is_sleeping": config.is_sleeping.load(Ordering::Relaxed),
         "display_connected": config.display_connected.load(Ordering::Relaxed),
@@ -317,6 +320,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             start_web_server(WebServerConfig {
                 port,
+                version: "1.2.3".to_string(),
                 settings_path: dir.join("settings.json"),
                 password: password.map(String::from),
                 allowed_hosts: vec!["nas.example.com".to_string()],
@@ -481,6 +485,7 @@ mod tests {
             response.contains(r#""display_connected":false"#),
             "{response}"
         );
+        assert!(response.contains(r#""version":"1.2.3""#), "{response}");
     }
 
     #[test]

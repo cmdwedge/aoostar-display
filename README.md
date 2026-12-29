@@ -20,6 +20,7 @@ It replaces the heavy vendor software with a fast, memory-safe Alpine Linux cont
   - **Panel 5 — Virtual Machines**: Running/total VM count, allocated `vCPU / RAM`, and an **auto-switching 4-card layout** showing each VM's **name + state / vCPU / RAM** (`Up • 2C / 4G`).
 - **Embedded WebUI (`http://<server-ip>:8744`)**:
   - Live `960×376` LCD screen mirror preview.
+  - Light and dark mode, or automatically the same as your device.
   - One-click **Power On / Power Off / Auto Mode / Next Panel** buttons.
   - Live telemetry bar (LAN IP, CPU, RAM, Network, Array, Disks, Docker, VMs).
   - **Global Panel Settings**: active panels, rotation interval, `°C`/`°F`, Date & Time format dropdowns.
@@ -146,7 +147,7 @@ These variables are used on every start:
 | `ENABLE_SYSINFO` | `true` | Collect system metrics. Disable to only use your own sensor files. |
 | `PANEL_CONFIG` | | Path of an alternative panel configuration instead of `/config/monitor.json`. |
 | `AUTO_OFF_ON_STOP` | `true` | Turn off LCD backlight on container stop. |
-| `RUST_LOG` | `info` | Logging verbosity (`info`, `debug`, `warn`, `error`). |
+| `RUST_LOG` | `info` | Logging verbosity (`info`, `debug`, `warn`, `error`). `debug` also logs every panel change and display update: only use it for troubleshooting. |
 
 These variables are **only used on first start** to create `/config/settings.json`. Afterwards, change the settings in the WebUI, or delete `settings.json` to start over. Invalid values are ignored and logged:
 
@@ -220,7 +221,7 @@ This project would not exist without the incredible reverse-engineering and open
 - **[Markus Zehnder (`zehnm/aoostar-rs`)](https://github.com/zehnm/aoostar-rs)** — for reverse-engineering the AOOSTAR LCD serial protocol and creating the clean, fast Rust crates (`asterctl`, `asterctl-lcd`, and `aster-sysinfo`) that power the core of this container. All original copyright notices and licenses are preserved intact.
 - **Fonts**: HarmonyOS Sans SC and DejaVu Sans (see `aoostar-rs/fonts/`).
 
-Forks, issues, and pull requests are warmly welcome!
+Forks, issues, and pull requests are warmly welcome! To report a problem, please use the link at the bottom of the WebUI, or the [form on GitHub](https://github.com/cmdwedge/aoostar-display/issues/new?template=bug_report.yml).
 
 ---
 

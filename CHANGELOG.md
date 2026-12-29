@@ -3,9 +3,21 @@
 Changes of the container and the modified `aoostar-rs` tools.
 See [aoostar-rs/CHANGELOG.md](aoostar-rs/CHANGELOG.md) for the upstream changes up to the fork.
 
-## Unreleased
+## 1.1.0 - 2026-12-29
+
+### Added
+- WebUI: light and dark mode. By default, the setting of your device is used. The selection at the top of the page is
+  stored in the browser.
+- WebUI: the version is shown at the bottom of the page, with links to the changelog and for reporting a problem. It is
+  also in the first line of the container log.
+- WebUI: show if there are unsaved changes, and ask before leaving the page without saving them.
+
+### Fixed
+- WebUI: the page was too wide for phones.
 
 ### Changed
+- Much shorter container log: panel changes (a line every 30 seconds) and the list of all panels and sensors at the start
+  are no longer logged by default. Set the log level to `debug` to see them.
 - Unraid template: follow the rules of Community Applications (valid category, plain description, requirements), and use
   drop-down lists for settings with fixed values. Existing installations are not affected.
 
